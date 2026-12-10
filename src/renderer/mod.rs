@@ -691,6 +691,9 @@ pub struct WgpuRenderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     requested_present_mode: RendererPresentMode,
+    requested_surface_alpha: RendererSurfaceAlpha,
+    surface_alpha_budget: RenderTargetBudget,
+    surface_alpha_output: Option<surface_alpha::SurfaceAlphaOutput>,
     surface_present_mode: RendererSurfacePresentMode,
     pre_present_notify: Option<Arc<dyn Fn() + Send + Sync>>,
     scale_factor: f64,
@@ -1940,6 +1943,7 @@ mod particles;
 mod pipelines;
 mod scalar_fields;
 mod scenes;
+mod surface_alpha;
 pub use capture::{CaptureCorrelation, CaptureError, RenderTargetCapture};
 mod target_lifecycle;
 mod targets;
@@ -2007,6 +2011,7 @@ use pipelines::{PipelineResources, create_pipeline};
 pub use scalar_fields::{
     ScalarFieldRenderError, ScalarFieldTexture, ScalarFieldTextureError, ScalarFieldUploadReport,
 };
+pub use surface_alpha::{RendererSurfaceAlpha, RendererSurfaceAlphaMode};
 pub use targets::{RenderTarget2d, RenderTargetContentId, RenderTargetError, TrailBuffer2d};
 use tessellation::{
     logical_viewport_scissor, offset_scissor, screen_clip_to_scissor, tessellate_scene,

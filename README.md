@@ -10,7 +10,12 @@ clipping, interpolation, GPU resources, composition, recovery, and rendering
 diagnostics. Physics, simulation stepping, domain entities, UI navigation, and
 plugins remain in the host application.
 
-This is **Sim;Engine 0.5.0**. It adds independent 3D layer resolutions, surface
+This is **Sim;Engine 0.6.0**. It adds explicit transparent native surfaces with
+bounded color/alpha conversion. Start with the
+[transparent-window guide](DOCUMENTATION.md#transparent-native-windows-06)
+and [0.6 changelog](CHANGELOG.md#060---2026-12-10).
+
+Sim;Engine 0.5.0 adds independent 3D layer resolutions, surface
 effects, bounded GPU capture, texture-region reuse and exact shaped-cluster
 editor geometry. Start with the [0.5 integration guide](DOCUMENTATION.md#05-integration-guide)
 and [0.5 changelog](CHANGELOG.md#050---2026-11-25).
@@ -135,25 +140,25 @@ NVIDIA or software-Vulkan runs. See [known boundaries](DOCUMENTATION.md#28-known
 
 ## Installation
 
-The following commands select version 0.5.0. The default feature set includes
+The following commands select version 0.6.0. The default feature set includes
 the `wgpu` renderer:
 
 ```bash
-cargo add sim-engine@0.5.0
+cargo add sim-engine@0.6.0
 ```
 
 or add it directly to `Cargo.toml`:
 
 ```toml
 [dependencies]
-sim-engine = "0.5.0"
+sim-engine = "0.6.0"
 ```
 
 Use core visual-state APIs without GPU dependencies:
 
 ```toml
 [dependencies]
-sim-engine = { version = "0.5.0", default-features = false }
+sim-engine = { version = "0.6.0", default-features = false }
 ```
 
 For local development, use a checkout instead of the registry version. Adjust
@@ -171,6 +176,7 @@ The local dependency does not establish that a registry release is available.
 Run the examples from a repository checkout matching the library version:
 
 ```bash
+cargo run --release --features text --example transparent_overlay
 cargo run --release --features text --example text_ui_updates
 cargo run --release --features text --example text_ui_updates -- --page fonts
 cargo run --release --features text --example text_ui_updates -- --font /path/to/MyFont.ttf
@@ -206,7 +212,7 @@ GPU copy work are reported separately from host-upload bytes.
 Enable the optional `text` feature:
 
 ```toml
-sim-engine = { version = "0.5.0", features = ["text"] }
+sim-engine = { version = "0.6.0", features = ["text"] }
 ```
 
 ```rust,no_run
@@ -418,14 +424,15 @@ From a clean Sim;Engine repository checkout, the Linux release gate
 checks the declared Rust 1.90 MSRV, all targets with and without the renderer
 and CPU fonts, strict clippy, rustdoc, Vulkan semantic GPU
 readback with a backend assertion, the Vulkan performance matrix on a real
-surface, real text/standalone-mesh recovery, a transactional nested-compositor
+surface, real text/standalone-mesh recovery, transparent/opaque native alpha lifecycle,
+a transactional nested-compositor
 HiDPI transition, and the publishable package boundary:
 
 ```bash
 ./scripts/linux_release_gate.sh
 ```
 
-After all 11 steps pass, the launcher atomically publishes
+After all 12 steps pass, the launcher atomically publishes
 `target/linux-release-evidence/`. Its `completion.txt` binds the successful
 gate and exact SHA; the same directory contains `linux-vulkan-surface.txt`,
 `linux-vulkan-adapter.txt`, `linux-vulkan-performance.txt`, and

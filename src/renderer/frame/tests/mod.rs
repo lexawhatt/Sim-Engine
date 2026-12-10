@@ -173,11 +173,19 @@ fn frame_report_exposes_single_present_contract_and_skipped_zeroes() {
         metrics: RendererFrameMetrics::default(),
         gpu_timing_id: None,
         surface_presented: true,
+        surface_alpha_conversion: false,
     };
     assert_eq!(drawn.command_encoder_count(), 1);
     assert_eq!(drawn.render_pass_count(), 1);
     assert_eq!(drawn.queue_submission_count(), 1);
     assert_eq!(drawn.surface_present_count(), 1);
+
+    let transparent = FrameReport {
+        surface_alpha_conversion: true,
+        ..drawn
+    };
+    assert_eq!(transparent.render_pass_count(), 2);
+    assert_eq!(transparent.surface_present_count(), 1);
 
     let offscreen = FrameReport {
         surface_presented: false,

@@ -8,7 +8,7 @@ if [[ "${SIM_ENGINE_RELEASE_SNAPSHOT:-0}" != 1 ]]; then
         scripts/linux_release_gate.sh "$@"
 fi
 
-echo "[1/11] clean release revision"
+echo "[1/12] clean release revision"
 start_sha=${SIM_ENGINE_RELEASE_SHA:?release snapshot did not provide an exact SHA}
 output_dir=${SIM_ENGINE_RELEASE_OUTPUT_DIR:?release snapshot did not provide an output directory}
 mkdir -p "$output_dir"
@@ -24,34 +24,34 @@ assert_provenance() {
 }
 assert_provenance
 
-echo "[2/11] formatting"
+echo "[2/12] formatting"
 cargo fmt --all -- --check
 bash scripts/check_source_layout.sh
 bash scripts/tests/release_snapshot_gate.sh
 bash scripts/tests/dense_scene_handshake.sh
 bash scripts/tests/dense_scene_semantics.sh
 
-echo "[3/11] Rust 1.90 minimum version"
+echo "[3/12] Rust 1.90 minimum version"
 cargo +1.90.0 check --all-targets --no-default-features
 cargo +1.90.0 check --all-targets --no-default-features --features fonts
 cargo +1.90.0 check --all-targets
 cargo +1.90.0 check --all-targets --all-features
 
-echo "[4/11] all Linux targets"
+echo "[4/12] all Linux targets"
 cargo test --all-targets --all-features
 cargo test --all-targets
 
-echo "[5/11] core-only and CPU fonts"
+echo "[5/12] core-only and CPU fonts"
 cargo test --all-targets --no-default-features
 cargo test --all-targets --no-default-features --features fonts
 
-echo "[6/11] strict clippy"
+echo "[6/12] strict clippy"
 cargo clippy --all-targets --no-default-features -- -D warnings
 cargo clippy --all-targets --no-default-features --features fonts -- -D warnings
 cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --all-features -- -D warnings
 
-echo "[7/11] public documentation"
+echo "[7/12] public documentation"
 cargo test --doc --no-default-features
 cargo test --doc --no-default-features --features fonts
 cargo test --doc --all-features
@@ -59,7 +59,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-default-features --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc --no-default-features --features fonts --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
 
-echo "[8/11] strict Linux Vulkan semantics"
+echo "[8/12] strict Linux Vulkan semantics"
 assert_provenance
 release_sha=$start_sha
 WGPU_BACKEND=vulkan \
@@ -98,7 +98,16 @@ grep -Fxq "oracle_format=$required_surface_format" "$output_dir/linux-vulkan-ada
 grep -Fxq "oracle_sample_count=$required_surface_sample_count" "$output_dir/linux-vulkan-adapter.txt"
 echo "GPU evidence: $output_dir/linux-vulkan-adapter.txt"
 
-echo "[9/11] named rendering performance matrix"
+echo "[9/12] native transparent and opaque surface lifecycle"
+assert_provenance
+SIM_ENGINE_REQUIRED_ADAPTER_PCI_BUS_ID="$required_adapter_pci_bus_id" \
+./scripts/transparent_surface_gate.sh "$output_dir/transparent-surface"
+grep -Fxq "vcs_sha=$start_sha" "$output_dir/transparent-surface/completion.txt"
+grep -Fxq 'status=passed' "$output_dir/transparent-surface/completion.txt"
+grep -Fxq 'release_snapshot=1' "$output_dir/transparent-surface/completion.txt"
+cp "$output_dir/transparent-surface/completion.txt" "$output_dir/linux-transparent-surface.txt"
+
+echo "[10/12] named rendering performance matrix"
 assert_provenance
 WGPU_BACKEND=vulkan \
 cargo run --release --features text --example text_ui_updates -- --acceptance
@@ -120,7 +129,7 @@ grep -Fxq "vcs_sha=$start_sha" "$output_dir/linux-dense-scene-performance.txt"
 grep -Fxq 'status=complete' "$output_dir/linux-dense-scene-performance.txt"
 grep -Fxq 'release_gate=true' "$output_dir/linux-dense-scene-performance.txt"
 
-echo "[10/11] package boundary"
+echo "[11/12] package boundary"
 assert_provenance
 git diff --check
 if cargo package --offline --list \
@@ -129,7 +138,7 @@ if cargo package --offline --list \
     exit 1
 fi
 
-echo "[11/11] package verification"
+echo "[12/12] package verification"
 cargo package --offline
 assert_provenance
 
@@ -141,7 +150,7 @@ package_id=$(cargo pkgid --offline)
 package_version=${package_id##*@}
 cp "${CARGO_TARGET_DIR:?}/package/sim-engine-$package_version.crate" "$artifact_root/package/"
 git archive --format=tar.gz --output="$artifact_root/source.tar.gz" "$start_sha"
-for example in rendering_benchmark_suite text_ui_updates texture_lifecycle_3d layered_3d dense_scene_benchmark; do
+for example in rendering_benchmark_suite text_ui_updates texture_lifecycle_3d layered_3d dense_scene_benchmark transparent_overlay; do
     cp "$CARGO_TARGET_DIR/release/examples/$example" "$artifact_root/binaries/"
 done
 (

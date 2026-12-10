@@ -1,6 +1,8 @@
 //! Borrowed, allocation-free context for correlating host and renderer measurements.
 
-use super::{RendererSurfacePresentMode, WgpuRenderer};
+use super::{
+    RendererSurfaceAlpha, RendererSurfaceAlphaMode, RendererSurfacePresentMode, WgpuRenderer,
+};
 
 /// Adapter and presentation context captured from the active renderer.
 ///
@@ -24,6 +26,9 @@ pub struct RendererDiagnostics<'renderer> {
     surface_format: wgpu::TextureFormat,
     sample_count: u32,
     present_mode: RendererSurfacePresentMode,
+    requested_surface_alpha: RendererSurfaceAlpha,
+    surface_alpha_mode: RendererSurfaceAlphaMode,
+    surface_alpha_allocation_bytes: usize,
 }
 
 impl RendererDiagnostics<'_> {
@@ -82,6 +87,21 @@ impl RendererDiagnostics<'_> {
         self.sample_count
     }
 
+    /// Requested native alpha policy, independent of window-manager behavior.
+    pub const fn requested_surface_alpha(&self) -> RendererSurfaceAlpha {
+        self.requested_surface_alpha
+    }
+
+    /// Concrete GPU alpha mode; not evidence of native-window transparency.
+    pub const fn surface_alpha_mode(&self) -> RendererSurfaceAlphaMode {
+        self.surface_alpha_mode
+    }
+
+    /// Nominal transparent composition and MSAA attachment bytes (zero if opaque).
+    pub const fn surface_alpha_allocation_bytes(&self) -> usize {
+        self.surface_alpha_allocation_bytes
+    }
+
     /// Actual presentation mode after capability-dependent fallback.
     pub const fn present_mode(&self) -> RendererSurfacePresentMode {
         self.present_mode
@@ -108,6 +128,9 @@ impl WgpuRenderer {
             surface_format: self.config.format,
             sample_count: self.sample_count,
             present_mode: self.surface_present_mode,
+            requested_surface_alpha: self.requested_surface_alpha(),
+            surface_alpha_mode: self.surface_alpha_mode(),
+            surface_alpha_allocation_bytes: self.surface_alpha_allocation_bytes(),
         }
     }
 }

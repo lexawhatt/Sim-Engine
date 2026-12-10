@@ -815,9 +815,10 @@ impl WgpuRenderer {
         let surface_view = surface_texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let render_view = self.surface_render_view(&surface_view);
         let (view, resolve_target) = match &self.multisample_target {
-            Some(target) => (&target.view, Some(&surface_view)),
-            None => (&surface_view, None),
+            Some(target) => (&target.view, Some(render_view)),
+            None => (render_view, None),
         };
         let mut encoder = self
             .device
@@ -832,7 +833,7 @@ impl WgpuRenderer {
                     depth_slice: None,
                     resolve_target,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(background.to_wgpu()),
+                        load: wgpu::LoadOp::Clear(self.surface_clear_color(background)),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -849,6 +850,7 @@ impl WgpuRenderer {
                 pass.draw(0..6, 0..preparation.visible_count as u32);
             }
         }
+        self.encode_surface_output(&mut encoder, &surface_view);
         self.queue.submit([encoder.finish()]);
         self.notify_before_present();
         self.queue.present(surface_texture);

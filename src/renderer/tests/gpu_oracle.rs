@@ -187,6 +187,7 @@ pub(super) fn run() {
                 "sim-engine GPU timestamps: adapter feature unavailable, no substitute measurement"
             );
         }
+        surface_alpha::verify_alpha_output(&adapter, &device, &queue);
         assert_gpu_large_center_circle(&adapter, &device, &queue, format).await;
         assert_gpu_stroke_pixel_matrix(&adapter, &device, &queue, format).await;
         exact_markers::assert_gpu_pixels(&device, &queue, format, sample_count);

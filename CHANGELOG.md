@@ -5,6 +5,37 @@ uses a Keep a Changelog-style structure and Semantic Versioning. While the
 public API is pre-1.0, minor releases may contain documented source-breaking
 changes.
 
+## 0.6.0 - 2026-12-10
+
+### Added
+
+- Explicit `RendererSurfaceAlpha::{Opaque, Transparent}` creation policy and
+  concrete `RendererSurfaceAlphaMode` diagnostics. Transparent initialization
+  and recovery select supported PreMultiplied or PostMultiplied, never Auto,
+  Inherit or opaque fallback.
+- Bounded transparent-window color conversion after linear composition/MSAA.
+  Native buffers contain straight or premultiplied sRGB electrical values as
+  selected; public colors and offscreen targets retain their existing contracts.
+- Transparent attachment budgets with transactional resize/recovery admission,
+  requested/selected alpha and allocation diagnostics, and a native
+  `transparent_overlay` example with text, image, overlap and recovery probes.
+
+### Migration
+
+- Add new `RendererInitError` alpha/format/storage cases and
+  `RendererConfigurationError::SurfaceAlphaStorage` to exhaustive matches.
+- Default surfaces explicitly select Opaque rather than backend Auto. Their
+  existing RGB/clear behavior is unchanged. A surface exposing only inherited
+  alpha now returns `UnsupportedSurfaceAlpha` instead of leaving composition
+  policy to the platform. Hosts must opt into transparent composition.
+- Transparent surface frames add one render pass, one draw and three generated
+  vertices. FrameBudget includes that draw/vertex cost; FrameReport reports the
+  extra render pass. Composition GPU timestamps exclude the final conversion
+  pass. Offscreen composed frames keep their original representation and counts.
+- Creating a transparent native window remains the host's responsibility.
+  Transparency, topmost placement and input passthrough are separate features.
+  See the transparent-window integration guide for budgets and platform limits.
+
 ## 0.5.0 - 2026-11-25
 
 ### Added

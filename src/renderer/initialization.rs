@@ -35,7 +35,9 @@ impl WgpuRenderer {
     /// Creates a renderer with explicit options.
     ///
     /// Use this when measuring renderer throughput or when the host application
-    /// needs control over presentation behavior or display scale.
+    /// needs control over presentation behavior, native alpha, or display scale.
+    /// Transparent mode needs a host window created with native transparency;
+    /// GPU mode selection alone cannot establish compositor support.
     pub async fn new_with_options(
         surface_target: impl Into<wgpu::SurfaceTarget<'static>>,
         width: u32,
@@ -92,9 +94,30 @@ impl WgpuRenderer {
             &surface_capabilities.present_modes,
         );
         config.present_mode = surface_present_mode.to_wgpu();
-        surface.configure(&device, &config);
 
+        let alpha_mode = super::surface_alpha::configure(
+            &mut config,
+            options.surface_alpha(),
+            &surface_capabilities,
+        )?;
         let sample_count = preferred_sample_count(&adapter, config.format);
+        let surface_alpha_output =
+            if options.surface_alpha() == super::RendererSurfaceAlpha::Transparent {
+                Some(
+                    super::surface_alpha::SurfaceAlphaOutput::new(
+                        &device,
+                        &config,
+                        sample_count,
+                        alpha_mode,
+                        options.surface_alpha_budget(),
+                        0,
+                    )
+                    .map_err(RendererInitError::SurfaceAlphaStorage)?,
+                )
+            } else {
+                None
+            };
+        surface.configure(&device, &config);
         let PipelineResources {
             pipeline,
             target_pipeline,
@@ -141,6 +164,9 @@ impl WgpuRenderer {
             queue,
             config,
             requested_present_mode: options.present_mode(),
+            requested_surface_alpha: options.surface_alpha(),
+            surface_alpha_budget: options.surface_alpha_budget(),
+            surface_alpha_output,
             surface_present_mode,
             pre_present_notify: None,
             scale_factor: options.scale_factor(),
@@ -371,11 +397,34 @@ impl WgpuRenderer {
         }
         validate_surface_dimensions(width, height, self.device.limits().max_texture_dimension_2d)?;
 
-        self.config.width = width;
-        self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
-        self.multisample_target =
-            create_multisample_target(&self.device, &self.config, self.sample_count);
+        if width == self.config.width && height == self.config.height {
+            self.surface.configure(&self.device, &self.config);
+            return Ok(());
+        }
+        let mut config = self.config.clone();
+        config.width = width;
+        config.height = height;
+        let surface_alpha_output = if let Some(output) = &self.surface_alpha_output {
+            Some(
+                super::surface_alpha::SurfaceAlphaOutput::new(
+                    &self.device,
+                    &config,
+                    self.sample_count,
+                    output.mode,
+                    self.surface_alpha_budget,
+                    output.bytes,
+                )
+                .map_err(RendererConfigurationError::SurfaceAlphaStorage)?,
+            )
+        } else {
+            None
+        };
+        let multisample_target =
+            create_multisample_target(&self.device, &config, self.sample_count);
+        self.surface.configure(&self.device, &config);
+        self.config = config;
+        self.multisample_target = multisample_target;
+        self.surface_alpha_output = surface_alpha_output;
         Ok(())
     }
 
@@ -383,7 +432,8 @@ impl WgpuRenderer {
     ///
     /// Invalid scale returns an error without changing either value. Zero
     /// physical dimensions update the scale but leave the minimized surface
-    /// configuration unchanged.
+    /// configuration unchanged. Transparent attachment budgets include old/new
+    /// overlap; rejection preserves both size and scale.
     pub fn resize_with_scale_factor(
         &mut self,
         width: u32,

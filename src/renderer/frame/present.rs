@@ -619,6 +619,13 @@ fn present_frame_with_vertices<'frame>(
         .saturating_add(particle_cpu_after);
     statistics.retained_buffer_bytes = planned.retained_buffer_bytes;
     statistics.source_counts = planned.source_counts;
+    if destination.is_none() && renderer.surface_alpha_output.is_some() {
+        statistics = statistics.adding(FrameStatistics {
+            vertex_count: 3,
+            draw_calls: 1,
+            ..FrameStatistics::default()
+        });
+    }
     validate_frame_budget(budget, statistics)?;
     renderer.ensure_vertex_capacity(streaming_vertices.len())?;
 
@@ -771,9 +778,17 @@ fn present_frame_with_vertices<'frame>(
         (_, Some(target)) => target.view.clone(),
         _ => return Err(FrameComposerError::TargetSizeMismatch),
     };
+    let render_view = if destination.is_some() {
+        &surface_view
+    } else {
+        renderer
+            .surface_alpha_output
+            .as_ref()
+            .map_or(&surface_view, |output| &output.view)
+    };
     let (view, resolve_target) = match &renderer.multisample_target {
-        Some(target) => (&target.view, Some(&surface_view)),
-        None => (&surface_view, None),
+        Some(target) => (&target.view, Some(render_view)),
+        None => (render_view, None),
     };
     let mut encoder = renderer
         .device
@@ -796,7 +811,7 @@ fn present_frame_with_vertices<'frame>(
                     load: wgpu::LoadOp::Clear(if destination.is_some() {
                         crate::renderer::premultiplied_wgpu_color(background)
                     } else {
-                        background.to_wgpu()
+                        renderer.surface_clear_color(background)
                     }),
                     store: wgpu::StoreOp::Store,
                 },
@@ -807,6 +822,9 @@ fn present_frame_with_vertices<'frame>(
             multiview_mask: None,
         });
         encoding::encode_items(renderer, &mut pass, ready, bindings);
+    }
+    if destination.is_none() {
+        renderer.encode_surface_output(&mut encoder, &surface_view);
     }
     if let Some(timing) = &timing {
         timing.resolve(&mut encoder);
@@ -842,5 +860,6 @@ fn present_frame_with_vertices<'frame>(
     );
     report.gpu_timing_id = gpu_timing_id;
     report.surface_presented = surface_presented;
+    report.surface_alpha_conversion = surface_presented && renderer.surface_alpha_output.is_some();
     Ok(report)
 }

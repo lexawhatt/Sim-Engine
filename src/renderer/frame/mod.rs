@@ -68,7 +68,9 @@ pub enum FrameBudgetResource {
 ///
 /// The default is deliberately finite. Production hosts should select limits
 /// from their frame-time and memory budgets instead of treating it as a device
-/// capability query.
+/// capability query. Transparent surface presentation includes the final
+/// encoding draw (three generated vertices, one draw call) in these limits.
+/// Surface attachments have a separate `WgpuRendererOptions` storage budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameBudget {
     max_passes: usize,
@@ -542,6 +544,7 @@ pub struct FrameReport {
     metrics: RendererFrameMetrics,
     gpu_timing_id: Option<GpuTimingId>,
     surface_presented: bool,
+    surface_alpha_conversion: bool,
 }
 
 impl FrameReport {
@@ -560,7 +563,8 @@ impl FrameReport {
         self.metrics
     }
 
-    /// Correlation key for this submitted pass's optional asynchronous GPU time.
+    /// Correlation key for the composition pass's optional asynchronous GPU time.
+    /// The final transparent-surface color encoding pass is excluded.
     /// Skipped frames never reserve a key. `None` also covers disabled/unavailable
     /// timing or a full diagnostics ring; inspect renderer timing statistics.
     pub const fn gpu_timing_id(self) -> Option<GpuTimingId> {
@@ -575,10 +579,16 @@ impl FrameReport {
         }
     }
 
-    /// Returns GPU render passes encoded by this composed frame.
+    /// Returns GPU render passes, including transparent-surface encoding when used.
     pub const fn render_pass_count(self) -> usize {
         match self.status {
-            RenderStatus::Drawn => 1,
+            RenderStatus::Drawn => {
+                if self.surface_alpha_conversion {
+                    2
+                } else {
+                    1
+                }
+            }
             RenderStatus::Skipped(_) => 0,
         }
     }
@@ -605,7 +615,8 @@ impl FrameReport {
 ///
 /// Calling [`FrameComposer::present`] performs all fallible geometry and
 /// ownership validation before acquiring the surface. A successful frame uses
-/// one clear, one command encoder, one queue submission, and one present.
+/// one composition clear, one command encoder, one queue submission, and one
+/// present. Transparent surfaces add a final color-encoding render pass.
 #[must_use = "a frame composer does no rendering until present or render_to_target is called"]
 pub struct FrameComposer<'frame> {
     renderer: &'frame mut WgpuRenderer,
@@ -1908,5 +1919,6 @@ fn frame_report(
         metrics: report.metrics,
         gpu_timing_id: None,
         surface_presented: false,
+        surface_alpha_conversion: false,
     }
 }

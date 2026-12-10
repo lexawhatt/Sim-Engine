@@ -97,6 +97,8 @@ pub struct WgpuRendererOptions {
     scale_factor: f64,
     max_quarantined_devices: usize,
     gpu_timing: bool,
+    surface_alpha: super::RendererSurfaceAlpha,
+    surface_alpha_budget: super::RenderTargetBudget,
 }
 
 impl WgpuRendererOptions {
@@ -116,7 +118,44 @@ impl WgpuRendererOptions {
             scale_factor,
             max_quarantined_devices: DEFAULT_MAX_QUARANTINED_DEVICES,
             gpu_timing: false,
+            surface_alpha: super::RendererSurfaceAlpha::Opaque,
+            surface_alpha_budget: super::RenderTargetBudget::new(
+                256 * 1024 * 1024,
+                512 * 1024 * 1024,
+            ),
         })
+    }
+
+    /// Requests opaque (default) or explicitly supported transparent composition.
+    ///
+    /// Transparent output requires a transparent native host window as well.
+    /// Unsupported alpha modes return an initialization/recovery error; there
+    /// is no opaque fallback. This does not set window position or input policy.
+    pub const fn with_surface_alpha(mut self, alpha: super::RendererSurfaceAlpha) -> Self {
+        self.surface_alpha = alpha;
+        self
+    }
+
+    /// Returns the requested native surface alpha policy.
+    pub const fn surface_alpha(self) -> super::RendererSurfaceAlpha {
+        self.surface_alpha
+    }
+
+    /// Sets transparent-surface attachment limits, including MSAA and old/new overlap.
+    ///
+    /// Defaults to 256 MiB final and 512 MiB peak. Opaque surfaces do not use
+    /// this budget. Counts the single-sample conversion source and any MSAA
+    /// attachment, not swapchain storage, driver metadata or in-flight retention.
+    /// Initialization, resize and recovery reject over-budget replacements
+    /// before changing the configured surface. No per-frame CPU upload is needed.
+    pub const fn with_surface_alpha_budget(mut self, budget: super::RenderTargetBudget) -> Self {
+        self.surface_alpha_budget = budget;
+        self
+    }
+
+    /// Returns transparent-surface attachment admission limits in nominal bytes.
+    pub const fn surface_alpha_budget(self) -> super::RenderTargetBudget {
+        self.surface_alpha_budget
     }
 
     /// Sets the bounded number of previous logical devices retained after recovery.
@@ -177,6 +216,11 @@ impl Default for WgpuRendererOptions {
             scale_factor: 1.0,
             max_quarantined_devices: DEFAULT_MAX_QUARANTINED_DEVICES,
             gpu_timing: false,
+            surface_alpha: super::RendererSurfaceAlpha::Opaque,
+            surface_alpha_budget: super::RenderTargetBudget::new(
+                256 * 1024 * 1024,
+                512 * 1024 * 1024,
+            ),
         }
     }
 }
@@ -277,7 +321,11 @@ impl WgpuRenderer {
     /// Replaced logical devices enter a bounded quarantine until this renderer
     /// is dropped. Some native swapchain drivers crash if a healthy previous
     /// device is destroyed immediately after the surface migrates to its
-    /// replacement. Device recovery should therefore remain exceptional rather
+    /// replacement. The requested alpha policy and attachment budget are
+    /// revalidated on the replacement adapter before installing it. Unsupported
+    /// transparency returns an error and leaves the previous configuration and
+    /// resource identities unchanged; a lost old device may still be unusable.
+    /// Device recovery should therefore remain exceptional rather
     /// than a normal quality switch. Query
     /// [`WgpuRenderer::remaining_device_recoveries`] before attempting it.
     pub async fn recover_device_and_surface(&mut self) -> Result<(), RendererInitError> {
@@ -338,7 +386,28 @@ impl WgpuRenderer {
             &surface_capabilities.present_modes,
         );
         config.present_mode = surface_present_mode.to_wgpu();
+        let alpha_mode = super::surface_alpha::configure(
+            &mut config,
+            self.requested_surface_alpha,
+            &surface_capabilities,
+        )?;
         let sample_count = preferred_sample_count(&adapter, config.format);
+        let surface_alpha_output =
+            if self.requested_surface_alpha == super::RendererSurfaceAlpha::Transparent {
+                Some(
+                    super::surface_alpha::SurfaceAlphaOutput::new(
+                        &device,
+                        &config,
+                        sample_count,
+                        alpha_mode,
+                        self.surface_alpha_budget,
+                        self.surface_alpha_allocation_bytes(),
+                    )
+                    .map_err(RendererInitError::SurfaceAlphaStorage)?,
+                )
+            } else {
+                None
+            };
         let PipelineResources {
             pipeline,
             target_pipeline,
@@ -386,6 +455,7 @@ impl WgpuRenderer {
         self.retired_devices.push(retired_device);
         self.adapter_info = adapter_info;
         self.config = config;
+        self.surface_alpha_output = surface_alpha_output;
         self.surface_present_mode = surface_present_mode;
         self.pipeline = pipeline;
         self.target_pipeline = target_pipeline;

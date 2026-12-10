@@ -291,6 +291,18 @@ pub enum RendererInitError {
     RequestDevice(wgpu::RequestDeviceError),
     /// The surface did not expose a usable default configuration.
     NoSurfaceConfig,
+    /// The requested alpha policy has no supported concrete surface mode.
+    UnsupportedSurfaceAlpha {
+        /// Policy which could not be satisfied (including during recovery).
+        requested: super::RendererSurfaceAlpha,
+    },
+    /// Transparent output requires an RGBA8 or BGRA8 surface, with optional sRGB encoding.
+    UnsupportedTransparentSurfaceFormat {
+        /// Surface format which cannot preserve the documented alpha encoding.
+        format: wgpu::TextureFormat,
+    },
+    /// Transparent-surface attachments exceeded their storage/overlap budget.
+    SurfaceAlphaStorage(super::RenderTargetLifecycleError),
     /// Requested physical dimensions exceed the selected device limit.
     SurfaceDimensionsTooLarge {
         /// Rejected physical width.
@@ -318,6 +330,17 @@ impl fmt::Display for RendererInitError {
             Self::CreateSurface(error) => write!(formatter, "failed to create surface: {error}"),
             Self::RequestAdapter(error) => write!(formatter, "failed to request adapter: {error}"),
             Self::RequestDevice(error) => write!(formatter, "failed to request device: {error}"),
+            Self::UnsupportedSurfaceAlpha { requested } => write!(
+                formatter,
+                "surface does not support requested alpha policy {requested:?}"
+            ),
+            Self::UnsupportedTransparentSurfaceFormat { format } => write!(
+                formatter,
+                "transparent surface requires RGBA8 or BGRA8, got {format:?}"
+            ),
+            Self::SurfaceAlphaStorage(error) => {
+                write!(formatter, "transparent surface storage: {error}")
+            }
             Self::NoSurfaceConfig => write!(formatter, "surface has no supported default config"),
             Self::SurfaceDimensionsTooLarge {
                 width,
@@ -344,6 +367,8 @@ impl Error for RendererInitError {}
 /// Invalid runtime or initialization configuration for [`WgpuRenderer`](crate::WgpuRenderer).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RendererConfigurationError {
+    /// Transparent-surface replacement was rejected before changing size or scale.
+    SurfaceAlphaStorage(super::RenderTargetLifecycleError),
     /// Logical-to-physical scale must keep all surface transforms normal and finite.
     InvalidScaleFactor {
         /// Rejected physical pixels per logical screen pixel.
@@ -368,6 +393,9 @@ pub enum RendererConfigurationError {
 impl fmt::Display for RendererConfigurationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SurfaceAlphaStorage(error) => {
+                write!(formatter, "transparent surface storage: {error}")
+            }
             Self::InvalidScaleFactor { scale_factor } => write!(
                 formatter,
                 "renderer scale factor must be finite, representable as f32, and keep every u32 surface transform in the normal f32 range, got {scale_factor}"

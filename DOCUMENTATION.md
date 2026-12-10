@@ -1,7 +1,7 @@
 # Sim;Engine Documentation
 
-This is the integration and engineering guide for **Sim;Engine 0.5.0**.
-Installation snippets target 0.5.0; use a path dependency when testing local changes.
+This is the integration and engineering guide for **Sim;Engine 0.6.0**.
+Installation snippets target 0.6.0; use a path dependency when testing local changes.
 Start with the [0.5 integration guide](#05-integration-guide) for the new APIs.
 For dense mathematical scenes, use the [dense 2D guide](#042-dense-2d-rendering).
 Use the [0.4 integration guide](#04-integration-guide) for established rendering,
@@ -31,9 +31,146 @@ Sim;Engine remains pre-1.0. Linux with
 Vulkan is its supported release target, and Rust 1.90 is the minimum supported
 Rust version.
 
+## Transparent native windows (0.6)
+
+The transparent-window API is available in 0.6.0. Sim;Logic should forward the typed policy when constructing
+its desktop renderer; it owns window creation, input cancellation, placement and
+external commands. No Samurai-specific behavior is part of Engine.
+
+Create the host window with native transparency enabled **before** creating its
+surface. For winit 0.30, the essential integration is:
+
+```rust,ignore
+let window = Arc::new(event_loop.create_window(
+    Window::default_attributes().with_transparent(true),
+)?);
+let size = window.inner_size();
+let options = WgpuRendererOptions::new(
+    RendererPresentMode::Vsync, window.scale_factor(),
+)?
+.with_surface_alpha(RendererSurfaceAlpha::Transparent)
+.with_surface_alpha_budget(RenderTargetBudget::new(
+    64 * 1024 * 1024, 128 * 1024 * 1024,
+));
+let mut renderer = WgpuRenderer::new_with_options(
+    window.clone(), size.width, size.height, options,
+).await?;
+let notify = window.clone();
+renderer.set_pre_present_notify(move || notify.pre_present_notify());
+let mut frame = renderer.begin_frame(
+    Color::rgba(0.0, 0.0, 0.0, 0.0), FrameBudget::default(),
+)?;
+// Add ordinary screen scenes, glyph runs, images or offscreen targets here.
+let report = frame.present()?;
+```
+
+The complete compilable example includes a retained font atlas, an RGBA image,
+translucent overlapping panels, a line and offscreen composition:
+
+```sh
+cargo run --features text --example transparent_overlay
+cargo run --features text --example transparent_overlay -- --acceptance
+cargo run --features text --example transparent_overlay -- --acceptance --opaque
+```
+
+Place the example over a contrasting ordinary application and inspect the empty
+background, text edges, image border and panel overlaps. `R` replaces the logical
+device and restores retained resources; `Esc` closes the window. `--acceptance`
+requests a real window resize, checks rejected-resize preservation, restores the
+device and requires confirmed surface presents. `--hold` leaves its result visible.
+`--require-scale` additionally requires an actual compositor-provided scale change
+within 50 seconds; move the window to a differently scaled output or use an isolated
+nested compositor. A changed host scale value alone is not native HiDPI evidence.
+The example neither requests topmost placement nor passes input through its window.
+
+For a repeatable isolated KDE/Wayland resize/HiDPI/recovery check of both transparent
+and opaque modes, pin the GPU and choose a new evidence directory:
+
+```sh
+SIM_ENGINE_REQUIRED_ADAPTER_PCI_BUS_ID=0000:01:00.0 \
+    ./scripts/transparent_surface_gate.sh /path/to/new-alpha-evidence
+```
+
+This requires KWin, kscreen-doctor, qdbus6 and dbus-run-session. It changes only a
+nested compositor's output scale, preserves original logs/source hashes, and
+qualifies the current working source rather than a release. Its virtual output
+does not replace visually inspecting transparency over an ordinary desktop app.
+
+
+### Alpha selection and diagnostics
+
+`RendererSurfaceAlpha::Opaque` is the default. It explicitly selects
+`RendererSurfaceAlphaMode::Opaque`; existing opaque RGB blending and clear behavior
+remain unchanged. `Transparent` prefers `PreMultiplied`, then `PostMultiplied`.
+Neither `Auto` nor `Inherit` establishes the requested contract.
+`RendererInitError::UnsupportedSurfaceAlpha { requested }` reports lack of support
+at initialization or recovery. There is no automatic opaque fallback. Transparent
+output selects RGBA8/BGRA8 formats, preferring sRGB over Unorm; lack of a compatible format returns
+`UnsupportedTransparentSurfaceFormat`.
+
+Record `renderer.diagnostics()` including `requested_surface_alpha()`,
+`surface_alpha_mode()` and `surface_alpha_allocation_bytes()`, plus adapter PCI ID,
+driver/backend, surface format/sample count, physical size and scale. Matching
+getters also exist directly on `WgpuRenderer`. These describe GPU configuration;
+they do not prove that the host window or compositor honors transparency.
+
+### Color representations
+
+| Boundary | RGB | Alpha |
+| --- | --- | --- |
+| Public `Color`, tints, clears | Straight linear-light RGB | Linear, normalized 0..1 |
+| Image/glyph input bytes | Straight sRGB RGB, decoded on sampling | Linear coverage/opacity |
+| Composition/MSAA/offscreen attachments | Premultiplied in linear light; sRGB attachments encode those values for storage | Source-over accumulated alpha |
+| Native PreMultiplied buffer | Unpremultiply linear RGB, encode sRGB, multiply encoded RGB by alpha | Accumulated alpha unchanged |
+| Native PostMultiplied buffer | Unpremultiply linear RGB, encode sRGB | Accumulated alpha unchanged |
+
+Do not premultiply public colors or input image bytes. Transparent clear colors
+are premultiplied once before clearing. Ordinary fragment outputs use straight
+linear color with source-over blending; intermediate-target composition recovers
+straight color before the blend multiplication. Fully transparent output stores
+zero RGB. The final native conversion runs after MSAA resolve and writes with
+blending disabled. It compensates an sRGB attachment's automatic encoding so
+premultiplication is applied in electrical space, as required by
+[Wayland buffer representation](https://wayland.app/protocols/color-representation-v1).
+Offscreen capture continues to expose the intermediate representation, not native
+window bytes. Desktop color management and composition are compositor concerns.
+
+### Lifetime, memory and recovery
+
+Keep the native window alive for the surface lifetime, install the pre-present
+callback, forward resize/DPI events using `resize_with_scale_factor`, and skip
+rendering while the host window is minimized. Resize keeps the selected alpha
+mode. Same-size reconfiguration reuses attachments. Recovery rechecks capabilities
+and recreates conversion resources before installing the replacement device;
+returned errors preserve previous configuration and resource identities. A lost
+old device is not made usable by rejecting a replacement. Existing renderer error
+handling and explicit restoration of images, glyphs and targets still apply.
+
+`with_surface_alpha_budget(RenderTargetBudget)` bounds nominal conversion-source
+and MSAA attachment storage: `width * height * 4 * (1 + samples)` with MSAA, or
+`width * height * 4` without it. Defaults are 256 MiB final and 512 MiB old-plus-new
+peak. These are admission limits, excluding swapchain storage, fixed pipeline
+metadata and backend-retained in-flight allocations. No new CPU staging/upload is
+needed each frame. Resize/recovery budgets include old/new overlap and reject
+before committing new size, scale or device. Opaque mode allocates no conversion
+texture and does not use this budget. GPU allocation/device faults follow the
+existing wgpu error model; admission is not an allocation-success guarantee.
+
+Surface FrameComposer output adds three generated vertices, one draw and one
+render pass. FrameBudget includes the vertices/draw; FrameReport and draw statistics
+report the extra work. Source counts remain host-item counts. Existing optional
+GPU timestamps measure the composition pass and exclude final native encoding;
+CPU encoding/submission timing includes both. Offscreen composition uses one pass
+and never performs the native conversion.
+
+Linux/Vulkan with KDE/Wayland is the validation target. A supported GPU alpha mode
+alone does not qualify a compositor, driver, Windows, macOS, HDR or other Linux
+configuration. Transparent content does not imply always-on-top placement, global
+hotkeys, input passthrough or access to another application's data.
+
 ## 0.5 integration guide
 
-Use the [installation instructions](README.md#installation) to select 0.5.0
+Use the [installation instructions](README.md#installation) to select 0.6.0
 or a local checkout.
 All existing feature boundaries remain: CPU geometry in `fonts`, renderer APIs
 in `wgpu`, and font-backed GPU text in `text`. MSRV remains Rust 1.90.
@@ -1171,14 +1308,14 @@ The default feature set includes the `wgpu` backend:
 
 ```toml
 [dependencies]
-sim-engine = "0.5.0"
+sim-engine = "0.6.0"
 ```
 
 Use the CPU-side visual-state APIs without GPU dependencies:
 
 ```toml
 [dependencies]
-sim-engine = { version = "0.5.0", default-features = false }
+sim-engine = { version = "0.6.0", default-features = false }
 ```
 
 | Configuration | Provides |
@@ -1191,7 +1328,7 @@ sim-engine = { version = "0.5.0", default-features = false }
 For CPU fonts without GPU dependencies:
 
 ```toml
-sim-engine = { version = "0.5.0", default-features = false, features = ["fonts"] }
+sim-engine = { version = "0.6.0", default-features = false, features = ["fonts"] }
 ```
 
 Window creation is deliberately outside the crate. The host may use `winit`,
@@ -2014,7 +2151,7 @@ No system font is implicitly selected, and no font is included in the library
 binary. The demonstration font and its license live under `examples/assets/fonts`.
 
 ```toml
-sim-engine = { version = "0.5.0", features = ["text"] }
+sim-engine = { version = "0.6.0", features = ["text"] }
 ```
 
 The default `wgpu` feature alone still accepts host-shaped glyph atlases and
@@ -3537,7 +3674,7 @@ and measurement method.
 
 ### 30. Official release procedure
 
-The commands below target the 0.5.0 release. For a later release, substitute its
+The commands below target the 0.6.0 release. For a later release, substitute its
 version and finish its dated changelog and migration notes first. Do not run
 publication or create a tag while review or the exact-commit release gate is
 pending. Run from the Sim-Engine repository, not a consumer checkout, and stop
@@ -3577,13 +3714,13 @@ case "$(git remote get-url origin)" in
   *) echo 'Wrong Git repository'; false ;;
 esac
 case "$(cargo pkgid --locked)" in
-  *'#sim-engine@0.5.0') ;;
+  *'#sim-engine@0.6.0') ;;
   *) echo 'Wrong repository or package version'; false ;;
 esac
 test -z "$(git status --porcelain --untracked-files=all)"
 test "$(git rev-parse HEAD)" = "$(git rev-parse origin/master)"
-test -z "$(git tag -l v0.5.0)"
-test -z "$(git ls-remote --tags origin refs/tags/v0.5.0)"
+test -z "$(git tag -l v0.6.0)"
+test -z "$(git ls-remote --tags origin refs/tags/v0.6.0)"
 ./scripts/linux_release_gate.sh
 ```
 
@@ -3597,12 +3734,12 @@ grep -Fxq "vcs_sha=$release_sha" \
 grep -Fxq 'status=passed' target/linux-release-evidence/completion.txt
 cargo package --list
 cargo package --locked
-crate=target/package/sim-engine-0.5.0.crate
-tar -xOf "$crate" sim-engine-0.5.0/.cargo_vcs_info.json \
+crate=target/package/sim-engine-0.6.0.crate
+tar -xOf "$crate" sim-engine-0.6.0/.cargo_vcs_info.json \
   | grep -Fq "\"sha1\": \"$release_sha\""
-! tar -xOf "$crate" sim-engine-0.5.0/.cargo_vcs_info.json \
+! tar -xOf "$crate" sim-engine-0.6.0/.cargo_vcs_info.json \
   | grep -Fq '"dirty": true'
-cargo publish -p sim-engine@0.5.0 --registry crates-io --dry-run --locked
+cargo publish -p sim-engine@0.6.0 --registry crates-io --dry-run --locked
 ```
 
 `cargo package` explicitly refreshes the local archive; do not assume a publish
@@ -3620,12 +3757,12 @@ test "$(git rev-parse HEAD)" = "$release_sha" &&
 test -z "$(git status --porcelain --untracked-files=all)" &&
 grep -Fxq "vcs_sha=$release_sha" target/linux-release-evidence/completion.txt &&
 grep -Fxq 'status=passed' target/linux-release-evidence/completion.txt &&
-cargo publish -p sim-engine@0.5.0 --registry crates-io --locked
+cargo publish -p sim-engine@0.6.0 --registry crates-io --locked
 ```
 
 Cargo may time out while waiting for the new version to appear in the registry
 index even after a successful upload. Before retrying, check the crates.io
-package page or run `cargo info sim-engine@0.5.0`; retrying an accepted version
+package page or run `cargo info sim-engine@0.6.0`; retrying an accepted version
 cannot overwrite it.
 
 #### 3. Tag the published commit
@@ -3637,40 +3774,40 @@ release tag for an upload that never succeeded, while the packaged
 ```bash
 test -n "${release_sha:?Use the SHA recorded in the published crate}" &&
 test "$(git rev-parse HEAD)" = "$release_sha" &&
-git tag -a v0.5.0 "$release_sha" -m "Sim;Engine v0.5.0" &&
-test "$(git rev-list -n 1 v0.5.0)" = "$release_sha" &&
-git push origin v0.5.0
+git tag -a v0.6.0 "$release_sha" -m "Sim;Engine v0.6.0" &&
+test "$(git rev-list -n 1 v0.6.0)" = "$release_sha" &&
+git push origin v0.6.0
 ```
 
 Tags for published versions are immutable release history. Never move or
-force-push one. If `v0.5.0` already exists, stop and verify its target instead
+force-push one. If `v0.6.0` already exists, stop and verify its target instead
 of replacing it.
 
 #### 4. Create the GitHub Release and verify public artifacts
 
-Prepare release notes from the `0.5.0` changelog section, then either use the
+Prepare release notes from the `0.6.0` changelog section, then either use the
 GitHub web interface or the GitHub CLI:
 
 ```bash
-gh release create v0.5.0 \
+gh release create v0.6.0 \
   --repo lexawhatt/Sim-Engine \
   --verify-tag \
-  --title "Sim;Engine v0.5.0" \
-  --notes-file /tmp/sim-engine-v0.5.0-notes.md
+  --title "Sim;Engine v0.6.0" \
+  --notes-file /tmp/sim-engine-v0.6.0-notes.md
 ```
 
 Finally verify all four public identities:
 
-- `https://crates.io/crates/sim-engine/0.5.0` shows version 0.5.0;
-- `https://docs.rs/sim-engine/0.5.0` completes successfully;
-- Git tag `v0.5.0` points to `$release_sha`;
+- `https://crates.io/crates/sim-engine/0.6.0` shows version 0.6.0;
+- `https://docs.rs/sim-engine/0.6.0` completes successfully;
+- Git tag `v0.6.0` points to `$release_sha`;
 - the GitHub Release names the same tag and is not marked as a prerelease.
 
 If a serious defect is discovered after publishing, do not attempt to delete
-or overwrite 0.5.0. Yank it and prepare a corrected patch release:
+or overwrite 0.6.0. Yank it and prepare a corrected patch release:
 
 ```bash
-cargo yank --version 0.5.0 sim-engine
+cargo yank --version 0.6.0 sim-engine
 ```
 
 The authoritative external references are Cargo's

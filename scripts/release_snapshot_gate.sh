@@ -149,7 +149,7 @@ case "$gate_script" in
         ;;
 esac
 if [[ "$gate_script" == scripts/linux_release_gate.sh ]]; then
-    required_evidence+=(linux-dense-scene-performance.txt)
+    required_evidence+=(linux-dense-scene-performance.txt linux-transparent-surface.txt)
 fi
 for evidence in "${required_evidence[@]}"; do
     if [[ ! -s "$staging_dir/$evidence" ]]; then
