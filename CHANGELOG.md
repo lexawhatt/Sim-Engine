@@ -5,6 +5,37 @@ uses a Keep a Changelog-style structure and Semantic Versioning. While the
 public API is pre-1.0, minor releases may contain documented source-breaking
 changes.
 
+## 0.6.1 - 2026-12-14
+
+### Documentation
+
+- Reorganize the integration handbook by task, keeping existing section anchors
+  available. Move text, dense-2D, 3D, transparency and performance recipes beside
+  the paths they explain; keep release history in this changelog.
+- Shorten the README and update rendering-path selectors with compact primitives,
+  glyph batches and fixed-screen scenes, with registry and local-development
+  dependency instructions.
+- Add a small `first_frame` windowed example with explicit window/renderer
+  ownership, resize/DPI forwarding and zero-size handling.
+- Compile self-contained handbook recipes in all-feature doctests and check local
+  documentation links in CI. Host-dependent fragments remain explicitly ignored.
+- Clarify existing surface requirements, eager subsystem creation and the
+  unbounded synchronous wait inside device recovery.
+
+### Compatibility
+
+- No runtime rendering behavior, public rendering API, feature defaults, MSRV or
+  dependency versions change. Existing 0.6.0 integrations need no migration.
+
+### Validation
+
+- Documentation checks, core/fonts/all-feature doctests, warning-free rustdoc and
+  compilation/linting of the new example passed locally. Ignored host-dependent
+  snippets remain explicitly marked.
+- CI completion is not a release prerequisite for this documentation patch, as
+  authorized by the maintainer. Native visual/GPU/performance qualification was
+  not rerun; this patch makes no new platform or performance claims.
+
 ## 0.6.0 - 2026-12-10
 
 ### Added

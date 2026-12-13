@@ -52,6 +52,7 @@ cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --all-features -- -D warnings
 
 echo "[7/12] public documentation"
+python3 scripts/check_documentation.py
 cargo test --doc --no-default-features
 cargo test --doc --no-default-features --features fonts
 cargo test --doc --all-features

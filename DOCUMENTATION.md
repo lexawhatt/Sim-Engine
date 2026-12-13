@@ -1,1285 +1,32 @@
 # Sim;Engine Documentation
 
-This is the integration and engineering guide for **Sim;Engine 0.6.0**.
-Installation snippets target 0.6.0; use a path dependency when testing local changes.
-Start with the [0.5 integration guide](#05-integration-guide) for the new APIs.
-For dense mathematical scenes, use the [dense 2D guide](#042-dense-2d-rendering).
-Use the [0.4 integration guide](#04-integration-guide) for established rendering,
-text and resource workflows, or the handbook below for the complete library.
-For older integrations, use the
-[archived 0.3 guide](https://github.com/lexawhatt/Sim-Engine/blob/v0.3.0/DOCUMENTATION.md).
-The [0.4.2 changelog](CHANGELOG.md#042---2026-09-25) describes the published baseline;
-the [0.4.1 changelog](CHANGELOG.md#041---2026-09-17) covers earlier optimizations,
-and the [0.4.0 changelog](CHANGELOG.md#040---2026-09-12) retains migration
-notes from 0.3.
-This guide is divided into two parts:
-
-- [Integration Handbook](#part-i-integration-handbook) - how to add the crate,
-  construct visual state, choose a rendering path, recover resources, and
-  measure performance.
-- [Engineering Reference](#part-ii-engineering-reference) - how the crate is
-  structured, which invariants it enforces, and where its responsibilities
-  end.
-
-For exact signatures and error variants, generate the Rust API reference:
-
-```bash
-cargo doc --all-features --no-deps --open
-```
-
-Sim;Engine remains pre-1.0. Linux with
-Vulkan is its supported release target, and Rust 1.90 is the minimum supported
-Rust version.
-
-## Transparent native windows (0.6)
-
-The transparent-window API is available in 0.6.0. Sim;Logic should forward the typed policy when constructing
-its desktop renderer; it owns window creation, input cancellation, placement and
-external commands. No Samurai-specific behavior is part of Engine.
-
-Create the host window with native transparency enabled **before** creating its
-surface. For winit 0.30, the essential integration is:
-
-```rust,ignore
-let window = Arc::new(event_loop.create_window(
-    Window::default_attributes().with_transparent(true),
-)?);
-let size = window.inner_size();
-let options = WgpuRendererOptions::new(
-    RendererPresentMode::Vsync, window.scale_factor(),
-)?
-.with_surface_alpha(RendererSurfaceAlpha::Transparent)
-.with_surface_alpha_budget(RenderTargetBudget::new(
-    64 * 1024 * 1024, 128 * 1024 * 1024,
-));
-let mut renderer = WgpuRenderer::new_with_options(
-    window.clone(), size.width, size.height, options,
-).await?;
-let notify = window.clone();
-renderer.set_pre_present_notify(move || notify.pre_present_notify());
-let mut frame = renderer.begin_frame(
-    Color::rgba(0.0, 0.0, 0.0, 0.0), FrameBudget::default(),
-)?;
-// Add ordinary screen scenes, glyph runs, images or offscreen targets here.
-let report = frame.present()?;
-```
-
-The complete compilable example includes a retained font atlas, an RGBA image,
-translucent overlapping panels, a line and offscreen composition:
-
-```sh
-cargo run --features text --example transparent_overlay
-cargo run --features text --example transparent_overlay -- --acceptance
-cargo run --features text --example transparent_overlay -- --acceptance --opaque
-```
-
-Place the example over a contrasting ordinary application and inspect the empty
-background, text edges, image border and panel overlaps. `R` replaces the logical
-device and restores retained resources; `Esc` closes the window. `--acceptance`
-requests a real window resize, checks rejected-resize preservation, restores the
-device and requires confirmed surface presents. `--hold` leaves its result visible.
-`--require-scale` additionally requires an actual compositor-provided scale change
-within 50 seconds; move the window to a differently scaled output or use an isolated
-nested compositor. A changed host scale value alone is not native HiDPI evidence.
-The example neither requests topmost placement nor passes input through its window.
-
-For a repeatable isolated KDE/Wayland resize/HiDPI/recovery check of both transparent
-and opaque modes, pin the GPU and choose a new evidence directory:
-
-```sh
-SIM_ENGINE_REQUIRED_ADAPTER_PCI_BUS_ID=0000:01:00.0 \
-    ./scripts/transparent_surface_gate.sh /path/to/new-alpha-evidence
-```
-
-This requires KWin, kscreen-doctor, qdbus6 and dbus-run-session. It changes only a
-nested compositor's output scale, preserves original logs/source hashes, and
-qualifies the current working source rather than a release. Its virtual output
-does not replace visually inspecting transparency over an ordinary desktop app.
-
-
-### Alpha selection and diagnostics
-
-`RendererSurfaceAlpha::Opaque` is the default. It explicitly selects
-`RendererSurfaceAlphaMode::Opaque`; existing opaque RGB blending and clear behavior
-remain unchanged. `Transparent` prefers `PreMultiplied`, then `PostMultiplied`.
-Neither `Auto` nor `Inherit` establishes the requested contract.
-`RendererInitError::UnsupportedSurfaceAlpha { requested }` reports lack of support
-at initialization or recovery. There is no automatic opaque fallback. Transparent
-output selects RGBA8/BGRA8 formats, preferring sRGB over Unorm; lack of a compatible format returns
-`UnsupportedTransparentSurfaceFormat`.
-
-Record `renderer.diagnostics()` including `requested_surface_alpha()`,
-`surface_alpha_mode()` and `surface_alpha_allocation_bytes()`, plus adapter PCI ID,
-driver/backend, surface format/sample count, physical size and scale. Matching
-getters also exist directly on `WgpuRenderer`. These describe GPU configuration;
-they do not prove that the host window or compositor honors transparency.
-
-### Color representations
-
-| Boundary | RGB | Alpha |
-| --- | --- | --- |
-| Public `Color`, tints, clears | Straight linear-light RGB | Linear, normalized 0..1 |
-| Image/glyph input bytes | Straight sRGB RGB, decoded on sampling | Linear coverage/opacity |
-| Composition/MSAA/offscreen attachments | Premultiplied in linear light; sRGB attachments encode those values for storage | Source-over accumulated alpha |
-| Native PreMultiplied buffer | Unpremultiply linear RGB, encode sRGB, multiply encoded RGB by alpha | Accumulated alpha unchanged |
-| Native PostMultiplied buffer | Unpremultiply linear RGB, encode sRGB | Accumulated alpha unchanged |
-
-Do not premultiply public colors or input image bytes. Transparent clear colors
-are premultiplied once before clearing. Ordinary fragment outputs use straight
-linear color with source-over blending; intermediate-target composition recovers
-straight color before the blend multiplication. Fully transparent output stores
-zero RGB. The final native conversion runs after MSAA resolve and writes with
-blending disabled. It compensates an sRGB attachment's automatic encoding so
-premultiplication is applied in electrical space, as required by
-[Wayland buffer representation](https://wayland.app/protocols/color-representation-v1).
-Offscreen capture continues to expose the intermediate representation, not native
-window bytes. Desktop color management and composition are compositor concerns.
-
-### Lifetime, memory and recovery
-
-Keep the native window alive for the surface lifetime, install the pre-present
-callback, forward resize/DPI events using `resize_with_scale_factor`, and skip
-rendering while the host window is minimized. Resize keeps the selected alpha
-mode. Same-size reconfiguration reuses attachments. Recovery rechecks capabilities
-and recreates conversion resources before installing the replacement device;
-returned errors preserve previous configuration and resource identities. A lost
-old device is not made usable by rejecting a replacement. Existing renderer error
-handling and explicit restoration of images, glyphs and targets still apply.
-
-`with_surface_alpha_budget(RenderTargetBudget)` bounds nominal conversion-source
-and MSAA attachment storage: `width * height * 4 * (1 + samples)` with MSAA, or
-`width * height * 4` without it. Defaults are 256 MiB final and 512 MiB old-plus-new
-peak. These are admission limits, excluding swapchain storage, fixed pipeline
-metadata and backend-retained in-flight allocations. No new CPU staging/upload is
-needed each frame. Resize/recovery budgets include old/new overlap and reject
-before committing new size, scale or device. Opaque mode allocates no conversion
-texture and does not use this budget. GPU allocation/device faults follow the
-existing wgpu error model; admission is not an allocation-success guarantee.
-
-Surface FrameComposer output adds three generated vertices, one draw and one
-render pass. FrameBudget includes the vertices/draw; FrameReport and draw statistics
-report the extra work. Source counts remain host-item counts. Existing optional
-GPU timestamps measure the composition pass and exclude final native encoding;
-CPU encoding/submission timing includes both. Offscreen composition uses one pass
-and never performs the native conversion.
-
-Linux/Vulkan with KDE/Wayland is the validation target. A supported GPU alpha mode
-alone does not qualify a compositor, driver, Windows, macOS, HDR or other Linux
-configuration. Transparent content does not imply always-on-top placement, global
-hotkeys, input passthrough or access to another application's data.
-
-## 0.5 integration guide
-
-Use the [installation instructions](README.md#installation) to select 0.6.0
-or a local checkout.
-All existing feature boundaries remain: CPU geometry in `fonts`, renderer APIs
-in `wgpu`, and font-backed GPU text in `text`. MSRV remains Rust 1.90.
-
-| Need | Public entry point | Contract |
-| --- | --- | --- |
-| Different 3D shading resolutions with shared visibility | `create_layered_target3d`, `render_layered_scene3d` | [Layered passes and effects](#independent-resolution-3d-passes-05) |
-| Observable allocation, resize and device replacement | `RenderTargetBudget`, target replacement methods | [Target lifecycle](#13-targets-composition-and-trails) |
-| Final composition capture and content correlation | `FrameComposer::render_to_target`, `capture_render_target` | [Composition and capture](#complete-composition-and-bounded-capture) |
-| Bounded texture edits without a full CPU image copy when unique/single-mip | `update_texture3d_region`, `update_scene3d_texture_region` | [Region updates and diagnostics](#partial-3d-texture-updates) |
-| Text mapped onto host-generated 3D surfaces | `create_texture3d_from_glyph_atlas` | [Atlas snapshots](#glyph-atlases-on-arbitrary-3d-surfaces-05) |
-| Exact cluster-aligned insertion/selection positions | `ShapedLine::clusters`, `caret_at`, `selection` | [Editor geometry](#exact-shaped-cluster-editor-geometry-05) |
-
-For a windowed application, integrate these calls into its existing renderer
-owner and frame loop. That owner retains targets, handles resize/device recovery,
-orders 3D and UI passes, and records draw/presentation outcomes. Engine does not
-require a second window host, input loop or application-specific scene model.
-
-The important limits are explicit: independent 3D layers accept Opaque/Mask;
-Blend/edges require the appropriate subsequent native path. Snap and affine UVs
-require Native rasterization. Capture verifies target pixels rather than desktop
-scanout. Exact text insertion uses complete shaping-cluster boundaries rather
-than inferred interior-ligature positions. Detailed rejection and recovery rules
-are in the linked contracts.
-
-## 0.4.2 dense 2D rendering
-
-The additions below are opt-in and additive. Existing `Scene`, `ScreenScene`,
-`PreparedScene` and text APIs keep their contracts. An ordinary scene still
-supports gradients, shadows, joined/dashed/marked strokes and arbitrary cameras;
-the compact path is deliberately narrower, not a replacement for these styles.
-Updating a dependency does not automatically convert streaming commands or
-individual glyph submissions. Adopt the new paths at the host's rendering bridge:
-
-1. Keep reusable ordinary geometry in `PreparedScene`. Use
-   `ScreenPrimitiveBatch2d` for compatible dense points/independent segments.
-2. Group adjacent same-atlas labels into `GlyphBatch2d` without moving them
-   across other painter-order content. Keep independent panel clips.
-3. Retain both resources across idle frames. Update only dirty batches on point
-   drag; update projected screen geometry and labels after camera pan/zoom.
-4. Record update reports separately from composed-frame metrics. Requalify the
-   consumer's complete input-to-present workload, not only this Engine fixture.
-
-### Compact screen primitives
-
-`ScreenPrimitiveBatch2d` retains solid circles, independent round-capped lines
-and square-cornered rectangles. Every primitive uses a 64-byte instance and a
-six-vertex quad. The shader evaluates the circular boundary analytically, so a
-small point and a large circle do not require different polygon segment counts.
-MSAA evaluates coverage at each sample; single-sample offscreen targets use
-binary edge coverage. This removes polygon approximation, not raster sampling.
-
-Positions, widths and captured clips are viewport-local logical pixels with
-positive Y downward. Project world positions through `Camera2d::world_to_screen`
-in the host when constructing screen-space visual state. With a flat 2D
-projection, scale world radii by camera zoom but keep a logical stroke width
-unchanged. A tilted projection turns a world circle into an ellipse, which this
-circle API does not represent. Likewise, use the compact rectangle only when
-its projected sides are screen-axis-aligned. Keep tilted circles, rotated
-rectangles and other unsupported projected shapes in `Scene`/`PreparedScene`;
-do not approximate them by a compact circle or axis-aligned bounding box. This
-explicit conversion does not move simulation or mathematical construction logic
-into the renderer.
-
-```rust,no_run
-use sim_engine::{Color, FrameBudget, FramePassOptions, LogicalPixels,
-    LogicalScreenPosition, ScreenPrimitive2d, ScreenPrimitiveBudget, WgpuRenderer};
-
-fn draw(renderer: &mut WgpuRenderer) -> Result<(), Box<dyn std::error::Error>> {
-    let primitives = [
-        ScreenPrimitive2d::circle(LogicalScreenPosition::new(40.25, 30.5),
-            LogicalPixels::new(3.0)?, Color::WHITE)?,
-        ScreenPrimitive2d::round_line(LogicalScreenPosition::new(20.5, 60.0),
-            LogicalScreenPosition::new(120.25, 80.5), LogicalPixels::new(2.0)?,
-            Color::rgb8(80, 200, 255).with_alpha(0.5))?,
-    ];
-    let batch = renderer.create_screen_primitive_batch(
-        &primitives, ScreenPrimitiveBudget::default())?;
-    let mut frame = renderer.begin_frame(Color::BLACK, FrameBudget::default())?;
-    frame.draw_screen_primitive_batch(&batch, FramePassOptions::new(0))?;
-    let _report = frame.present()?;
-    Ok(())
-}
-```
-
-Retain the batch between frames. `update_screen_primitive_batch` reuses adequate
-CPU/GPU capacity and skips instance writes when data is unchanged. The update
-report owns these upload bytes: they are not uploads performed by the later
-frame. Its CPU work also happens outside the frame's preparation interval.
-Use smaller batches for independently changing regions, but do not reorder
-translucent objects. Only adjacent equal clips merge; a batch remains one ordered
-frame item. Use multiple items to interleave primitives and text.
-
-`ScreenPrimitive2d::from_screen_scene` converts compatible scenes atomically.
-Unsupported styles report a command index instead of silently losing a shape.
-Adjacent capsules are independent lines, not a polyline-join implementation.
-Colors must be normalized linear RGBA. Degenerate or non-portable inputs are
-rejected, and viewport-dependent arithmetic is checked before drawing. Geometry
-proofs are bounded, tied to the owned snapshot, exact camera-uniform bytes and
-destination scale; changed geometry or source precision invalidates them, while
-clips cannot change shader positions. Constructors return
-`ScreenPrimitiveError::PrecisionLimit` when source conversion and fragment
-arithmetic cannot meet the precision envelope. Drawing additionally requires
-the combined source/transform bound to fit within **0.25 physical pixels** at
-the actual destination density; otherwise it returns
-`RendererFrameError::InvalidGeometryTransform` before submission. This bound
-concerns the mathematical boundary, not antialiasing: pixels intersecting the
-boundary still depend on the target's sample count. Extreme finite coordinates
-are not a promise of subpixel accuracy, and accepted construction alone is not
-a promise that every later target scale is representable.
-
-`ScreenPrimitiveBudget` limits primitive count, retained CPU capacity, GPU
-capacity and per-update payload. Growth may overlap old and new allocations,
-bounded by twice the respective resident limits; caller input storage and driver
-internals are excluded. `retained_cpu_bytes()` and `gpu_buffer_bytes()` expose
-actual owned capacities. Frame budgets additionally charge referenced work and
-deduplicate repeated references to a resource. No work is dropped to fit a limit.
-
-After device replacement call `restore_screen_primitive_batch`; no source
-scene is needed. The restored batch starts with fresh device identity and proof
-state. `render_screen_primitive_batch_to_target` uses explicit
-`PhysicalPerLogical` density and an optional positioned logical viewport,
-independent of the window DPI. Like other offscreen submissions, its `Drawn`
-does not mean a surface was presented. This direct target method does not expose
-GPU timestamp samples; composed surface frames do.
-
-### Preparation and adapter diagnostics
-
-The preparation interval historically named `metrics.tessellation()` includes
-numeric/topology validation and retained draw preparation, not only triangle
-generation. Composed frames now expose `metrics.preparation()` with four
-non-overlapping calling-thread durations: `tessellation()`,
-`geometry_validation()`, `retained_draws()`, and `other()`. Their `total()` equals
-the existing preparation interval. Other rendering paths return `None` rather
-than reporting unsupported substages as zero. Uploads and acquisition remain
-separate; neither a CPU duration nor a surface wait is hardware GPU execution.
-
-`WgpuRenderer::diagnostics()` returns an allocation-free borrowed snapshot of
-the selected adapter/backend/driver, vendor/device IDs, physical PCI address
-when available, DPI, physical surface size, format, sample count, and actual
-present mode. Record this context with host-level measurements. Obtain a new
-snapshot after resizing, changing scale, or replacing the logical device; do
-not infer the adapter from the list of GPUs installed in the machine.
-
-The existing opt-in GPU timestamps remain asynchronous. Correlate sample IDs
-with submitted `FrameReport`s, report missing samples, and keep acquisition and
-host scene construction separate from GPU pass time. The new diagnostics do
-not add a synchronous GPU readback to normal rendering.
-
-### Reproduce the dense workload
-
-The benchmark uses 19 geometry commands and three already-shaped four-glyph
-labels per construction, distributed across 24 clipped regions. It runs idle,
-camera pan, zoom and single-construction drag phases. Domain construction and
-font shaping are outside this fixture; projection, resource updates, frame
-composition and renderer work are measured. Individual raw samples distinguish
-host updates, numeric proofs, uploads, surface acquisition and asynchronous GPU
-execution. An unavailable timestamp or skipped frame is not a successful sample.
-
-```bash
-cargo run --release --all-features --example dense_scene_benchmark -- \
-    --constructions 500 --mode analytic --labels batch \
-    --frames 120 --trials 3 --warmup 20 --require-gpu --recovery
-```
-
-Compare `--mode streaming --labels runs` with the retained paths; use
-`--mode prepared` for ordinary retained geometry and `--labels off` to isolate
-geometry. Keep visual inputs, physical adapter and measurement conditions fixed.
-A baseline capacity failure is reported as a failure, not as a smaller workload
-or a dropped-geometry success. The normal diagnostic run reports distributions
-without claiming the target was met. `--maximum-ms 16.67` additionally requires
-each warm phase/trial's end-to-end p95 to meet that threshold.
-
-On a clean committed checkout, `scripts/dense_scene_benchmark_matrix.sh
---acceptance` runs the fixed 100/500/2000 analytic-plus-batched-label reference
-workload in an isolated 1280x800, scale-1 KWin compositor. Set
-`SIM_ENGINE_REQUIRED_ADAPTER_PCI_BUS_ID` to the physical Vulkan adapter being
-qualified. The Linux release wrapper obtains this identity from its surface
-probe and runs this gate in addition to semantic, HiDPI and existing performance
-checks. Successful evidence includes the exact source, binary hash, raw trials,
-GPU correlation, recovery and resource counters. It is not a promise that an
-arbitrary application or different GPU achieves 60 FPS.
-
-The reference gate requests `NoVsync` and records the actual selected mode
-(Immediate on the measured NVIDIA reference). Use `--vsync` for a separate
-presentation-cadence diagnostic. FIFO/compositor scheduling and format selection
-can differ: the development FIFO/BGRA 2000-construction probe showed roughly
-29-30 ms pan/zoom p95, despite the separate Immediate/RGBA reference meeting
-16.67 ms in every trial. Both ran on the same physical GPU in separate isolated
-KWin instances. This is not a controlled present-mode-only comparison, nor a
-claim of locked 60 FPS for the consumer's original Vsync application. Preserve
-those contexts and acquisition costs instead of relabeling one as the other.
-
-### Many prepared labels on one atlas
-
-`GlyphBatch2d` snapshots several already-prepared `GlyphRun2d` placements.
-Each placement retains its own logical translation, normalized multiplicative
-tint, and optional viewport-local clip. It does not shape or rasterize again.
-For the `.ttf`/`.otf` text path, use `TextRun2d::glyph_run()` for each placement
-and `TextAtlas2d::atlas()` for batch creation and drawing. This uses the normal
-font atlas; batching does not require a synthetic or bitmap-only font.
-Only adjacent equal-clip spans share a draw; input order is painter order,
-including half-alpha overlaps. A batch is one frame item. Split it at any
-boundary where other geometry must draw between labels.
-
-```rust,ignore
-let placements = [
-    GlyphRunPlacement2d::new(&first_run, ImageBatchPlacement::new(
-        LogicalScreenVector::new(10.25, 20.5), Color::WHITE,
-    )?),
-    GlyphRunPlacement2d::new(&second_run, ImageBatchPlacement::new(
-        LogicalScreenVector::new(120.0, 20.5), Color::rgb8(80, 200, 255),
-    )?).with_clip(panel_clip),
-];
-let mut labels = renderer.create_glyph_batch(
-    &atlas, &placements, GlyphBatchBudget::default(),
-)?;
-
-// Reuse labels on unchanged frames. After changing layout, tint, or text:
-let update = renderer.update_glyph_batch(&atlas, &mut labels, &placements)?;
-let mut frame = renderer.begin_frame(background, FrameBudget::default())?;
-frame.draw_glyph_batch(&atlas, &labels, ImageSampling::Linear, FramePassOptions::new(10))?;
-let report = frame.present()?;
-```
-
-Later mutation of an input run does not implicitly mutate the snapshot. Explicit
-updates preserve the previous valid batch on synchronous validation/allocation
-failure, reuse adequate capacity, and perform no instance upload for unchanged
-sprite data. Clip-only changes update spans rather than glyph pixels. Budget
-limits charge total glyphs, placements, and retained CPU capacity; inspect
-`recovery_memory_bytes()` and `gpu_allocation_bytes()` instead of summing the
-same shared atlas repeatedly. Creation and update work happens outside the
-frame report. Record update uploads through `GlyphBatchUploadReport::instances()`;
-measure initial creation separately because it has no dedicated upload report.
-
-After device replacement, restore the original atlas, then call
-`restore_glyph_batch(&restored_atlas, &labels)`. Restoration uses the snapshot;
-the source runs need not still exist. An unrelated atlas with identical pixels
-is not a valid substitute for the original atlas's recovery identity.
-
-## 0.4.1 performance guide
-
-Version 0.4.1 reduces CPU validation, staging and upload work while retaining
-the 0.4 API and rendering contracts. Existing integrations require no source
-migration. The optional offscreen surface optimization stays disabled until
-the host explicitly enables it; measure its cost on representative scenes.
-
-- Texture region edits regenerate and upload only affected lower-mip rectangles.
-  Their bytes match complete regeneration, including odd dimensions and alpha.
-  Reports and upload/staging budgets charge these rectangles. Unique single-level updates
-  patch retained CPU pixels after admission without cloning the complete image;
-  mipmapped or aliased updates still clone the recovery chain. Alpha-bearing
-  history may still require a full base-alpha scan; shared textures
-  still copy their entire GPU chain. This is not an O(patch-area) whole-update
-  promise. Full-image patches retain full-chain filtering and upload work.
-- `Native` surface validation first attempts a sufficient whole-mesh numerical
-  proof. Immutable source metadata includes nonzero component magnitudes, not
-  just an AABB: tiny interior or unused coordinates must not escape validation.
-  Model and camera arithmetic are bounded separately. Cancellation or uncertain
-  arithmetic falls back to the original source-ordered vertex checks, including
-  the same object/triangle/vertex error attribution. This is not culling.
-- Adjacent retained Opaque/Mask surfaces can share one instanced draw when their
-  actual geometry streams, texture/filter/address bindings and pipelines match.
-  Transforms, tint, UV transforms, cutoff and fog remain per instance. No object
-  is reordered. Blend, generated CPU-clipped geometry and incompatible bindings
-  break batches. `draw_call_count()` reports the commands actually encoded;
-  object and triangle counts retain their previous meaning.
-- Frames without drawable mathematical edges skip padded per-object edge
-  staging/uploads and do not grow its GPU buffer. Previously allocated capacity
-  remains available for future edge frames and remains included in memory
-  counters. Mixed scenes retain the existing visible-object offsets.
-- Active fog attempts the same conservative model-transform proof followed by
-  the camera-forward depth row. Only a successful proof skips per-vertex fog
-  validation. Otherwise the original normal-then-fog checks run in source order,
-  preserving the first failing vertex and reason.
-- Repeated source normals can reuse a successful directional-lighting proof
-  within one object validation call, using bounded stack storage. There is no
-  cross-frame or cross-transform cache to invalidate. Distinct normals still
-  undergo the original numerical proof. CPU-clipped vertex attributes are
-  calculated exactly as before; neither lighting nor fog is approximated.
-- `StrictPortable` classification can reuse successful clip ranges and auxiliary
-  attributes for repeated source indices within a single immutable validation
-  call. Bounded stack storage replaces repeated calculations, not validation:
-  original triangle attribution, source order and generated attributes remain
-  unchanged. Cache collisions always recompute using the complete source index.
-- Triangles proven wholly inside the frustum can bypass polygon clipping after
-  satisfying the same positive-W, plane, unique-vertex and projected-orientation
-  checks. Inconclusive cases enter the original clipper. Exact orthographic
-  division by one still retains the complete outward WGSL uncertainty envelope.
-- Frame preparation retains object, clipping, color, lighting, edge and sorting
-  arrays. It repeats all validation and clears active derived records on every
-  failure. Generated limits apply to active geometry/upload counts, not idle
-  high-water capacity. Active sorting capacity must still fit the current
-  sorting budget; an oversized previous allocation is replaced transactionally.
-  A fresh non-mutating preflight may therefore report less sorting capacity than
-  a draw reusing a larger compliant allocation; semantic counts are unchanged.
-- Camera/instance/edge uniform uploads compare exact POD bytes with the immediate
-  previous GPU contents, not scene IDs or revision numbers. A changed buffer gets
-  one aligned first-to-last changed span. New buffers or missing staging history
-  force full active-prefix initialization. Zero upload bytes do not skip validation,
-  target clearing, drawing, submission or GPU timing. Generated clip streams are
-  still uploaded on each draw.
-- `retained_frame_cpu_bytes()` includes all retained frame-array capacities,
-  including idle clipping/sorting storage. `staging_capacity_bytes()` equals it
-  at encoding time. `peak_frame_cpu_bytes()` is a conservative capacity-overlap
-  bound: reused arrays count once; replaced arrays count old plus new storage.
-  It excludes fixed proof stacks and allocator/driver internals, and is not RSS.
-- `Scene3d::statistics()` and `visible_object_count()` use exact incremental
-  counters rather than scanning objects/resources. Shared allocations count once;
-  hiding an object changes visibility but does not release its resources.
-  Insert/remove/rebind and dynamic updates publish counters only when committed;
-  recovery reconstructs them. Sorted resource lookup and stable object order are
-  unchanged, so insertion/removal can still move table or object records.
-- `Mesh3dRenderBudget::with_offscreen_surface_culling(true)` is an optional,
-  default-disabled Native surface optimization. After every original validation
-  and budget check succeeds, conservative model/camera intervals may prove that
-  a complete surface lies outside one common frustum plane. Uncertain objects,
-  StrictPortable and any wireframe style keep their original submission. It does
-  not mutate host visibility, bypass invalid geometry, or perform occlusion tests.
-  `preflight().culled_object_count()` and `culled_triangle_count()` describe
-  omissions separately from generated/clipped geometry. Actual object/triangle
-  submission counts decrease; all admission budgets still charge the unculled
-  scene. Instance storage, sorting and uploads are not compacted. Omitting
-  individual shared instances can split one batch into more draws: enable it
-  only after measuring the application's geometry and camera distribution.
-
-For an off/on comparison using the same executable and static source membership:
-
-```bash
-cargo run --release --example mesh3d_scene_benchmark -- \
-  --case outside --policy native --objects 64 --side 128 --culling off
-cargo run --release --example mesh3d_scene_benchmark -- \
-  --case outside --policy native --objects 64 --side 128 --culling on
-```
-
-Also compare `repeated` (inside), `outside_all`, `outside_distinct`, and
-`outside_alternating`; use small `--side 1` objects to expose batch-fragmentation
-costs. Hardware, power state and desktop scheduling must be comparable. These
-are diagnostics, not a universal frame-rate guarantee.
-
-StrictPortable topology, mathematical edges, normal/fog safety contracts, device
-provenance, resource budgets and failure transactionality are unchanged. Dense
-Native chunks and repeated meshes benefit most; uncertain fog arithmetic,
-unique normals and strict clipping can still dominate other workloads. No shader
-precision, MSAA quality, mip level or potentially visible geometry is reduced.
-
-Use `mesh3d_scene_benchmark` to compare unchanged workloads on the same physical
-adapter. Report preflight, staging/upload, encode/submit, GPU pass timings and
-surface acquisition separately. FPS also includes desktop scheduling and is not
-a standalone measure of CPU savings. Preserve all trials and check actual
-submitted counts, uploads and complete timestamp coverage before interpreting
-speedups. See the [0.4.1 changelog](CHANGELOG.md#041---2026-09-17).
-
-Measure genuinely active lighting and fog separately from unlit surfaces:
-
-```bash
-cargo run --release --all-features --example mesh3d_scene_benchmark -- \
-    --case lit_fog --policy native --objects 64 --side 32 --frames 120 --trials 3
-```
-
-Replace `lit_fog` with `lit` or `fog` to isolate the two costs, use `lit_smooth`
-for a curved surface with diverse normals, and use `strict` for the unchanged
-strict topology contract. The environment fixtures use the same fixed camera
-as `repeated`, supply actual normals where needed, and log nonzero directional
-light/fog settings. Benchmark source revision, physical GPU and
-binary identity belong with any comparison. Internal modules separate resource
-ownership, initialization, scene/dynamic/particle/field/target entry points,
-frame composition/presentation, numerical validation, styles and test fixtures.
-This reorganization does not change public imports, feature boundaries, shader
-formulas or the exact mandatory GPU-test entry point.
-
-## 0.4 integration guide
-
-The 0.4 API provides dynamic visual-state updates, material/texture lifecycle,
-reusable text preparation and reproducible measurements. Version 0.4.1 adds
-profiling-driven optimizations while preserving reuse, validation and budget
-guarantees. No universal frame rate is promised.
-
-For a git integration, pin a tested commit with Cargo's `rev` field and retain
-the host lockfile. A moving branch or `_DEV` label is not reproducible evidence.
-Consumer acceptance and Engine gates are distinct checks; official artifacts
-follow the [release procedure](#30-official-release-procedure).
-
-### In-place presentation changes and complete restoration
-
-Standalone `renderer.restore_mesh3d(&mesh)` preserves complete material policy.
-The dev.4 prerelease had an omission here that is corrected in 0.4.0.
-Restoration preserves complete mip pixels/options, sampling, tint, signed
-UV transformation, addressing, opaque/alpha-capable rebinding policy and every
-reserved geometry/attribute capacity. Existing source aliases do not change.
-Separate standalone restore calls recreate separate GPU resources; use
-`renderer.restore_scene3d(&mut scene)` when shared-resource deduplication and
-stable object IDs across device replacement are required. Surface styles still
-belong to scene objects, not standalone mesh handles.
-
-For an animated clear color, mutate the existing scene:
-
-```rust
-use sim_engine::{Color, Scene3d};
-
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let mut scene = Scene3d::new(Color::BLACK)?;
-scene.set_background(Color::rgba(0.1, 0.2, 0.3, 0.5))?;
-# Ok(())
-# }
-```
-
-The setter explicitly accepts normalized straight-linear RGBA, even on a scene
-created by the legacy opaque constructor. Non-finite or out-of-range channels
-return `Scene3dError::InvalidBackground` without modifying the previous color.
-This performs no allocation or GPU upload and changes no IDs, object/material
-state, resource capacity, lighting or fog. Offscreen rendering premultiplies
-the clear color; do not premultiply the setter input. It changes the target
-clear, not an environment sky mesh or simulation state.
-
-Use `scene.set_texture_material(id, Some(&material))` to attach/replace a
-texture material, and `scene.set_texture_material(id, None)` to remove it.
-The object's topology, UVs, normals, vertex colors, edge buffers and reserved
-capacities are shared unchanged. No GPU allocation, copy or upload occurs;
-fallible CPU scene-accounting reservation can still be needed for new texture
-references. Existing mesh handles and other scene objects retain their previous
-materials. Transform, surface/edge style, visibility and stable ID do not change.
-`mesh.without_material()` returns an independent material-free handle with the
-same buffers if a standalone snapshot is preferred. It does not restore a stale
-resource onto a new device.
-
-Material rebinding validates the object ID first, then texture/mesh generation,
-UV availability, styles and final scene resource/storage limits. Errors leave
-the old visual state intact; texture-specific failures are nested in
-`Scene3dError::Texture`. The `Scene3dMeshUpdateReport` includes unique scene-wide
-old-plus-incoming CPU/GPU peaks, just like `set_mesh`; these are reports, not new
-peak limits or a promise that previously submitted resources retire immediately.
-Already uploaded incoming textures and external aliases remain host-owned.
-Detaching the last scene reference removes its texture bytes from final scene
-statistics, not necessarily from the process or GPU driver.
-
-### CPU shaping without GPU dependencies
-
-Enable `fonts` with default features disabled for CPU font/metrics work. The
-existing `text` feature still enables both fonts and wgpu text integration.
-`FontFace::shape_line` remains available. A caller-owned session reduces repeated
-face parsing, plan construction and storage allocation for changing labels:
-
-```rust,no_run
-use sim_engine::{FontBudget, FontFace, LogicalPixels, PhysicalPerLogical,
-    TextLayoutBudget, TextShapingSession, TextStyle};
-
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let font = FontFace::from_bytes(std::fs::read("assets/Label.ttf")?, FontBudget::default())?;
-let style = TextStyle::new(LogicalPixels::new(24.0)?, PhysicalPerLogical::new(1.25)?)?;
-let budget = TextLayoutBudget::default();
-let mut shaping = TextShapingSession::new(&font, style, budget)?;
-let mut line = shaping.shape_line("Count: 100")?;
-shaping.update_line(&mut line, "Count: 101")?;
-# Ok(())
-# }
-```
-
-Each session fixes font/style/work limits, retains at most one shaping plan
-matched to resolved script/direction/language, and has no global string cache.
-Script changes may rebuild that plan and allocate. Engine scratch counters
-exclude dependency-owned face/plan/buffer allocations whose capacities are not
-exposed; this is not a hostile-font memory sandbox. `clear_scratch` releases the
-session's scratch/plan without invalidating previously returned lines.
-
-With `text`, pass the immutable CPU line to
-`TextAtlas2d::prepare_from_shaped(renderer, &line, budget)`, then update with
-`update_from_shaped(renderer, &mut run, &line, budget)`. These methods do not
-invoke shaping again. They require the exact originating font identity and
-style, including DPI and requested direction; font clones share identity,
-independently loaded identical font bytes do not. Changed-run failures preserve
-the old drawable, with the existing bounded atlas-cache-warming exception.
-Compatible unchanged GPU updates report zero work and do not consume the work
-budget; provenance checks still run first.
-
-#### Exact shaped-cluster editor geometry (0.5)
-
-`ShapedGlyph::logical_x/y` are drawing origins including the font's positioning
-offsets. They are not insertion positions. `pen_start()` and `pen_end()` expose
-the pre-offset pen in baseline-relative logical pixels, including shaped
-advances/kerning. `ShapedLine::clusters()` borrows the same shaped result without
-reshaping, rasterization, GPU work or additional allocation.
-
-Each `ShapedCluster` provides its half-open logical UTF-8 `byte_range`, output
-`glyph_range`, zero-based `visual_index`, pen endpoints, signed advance and
-logical `start_caret`/`end_caret`. Its `line()` preserves source text, exact font
-identity and `TextStyle`; `ShapedLine::resolved_direction()` is always Ltr or Rtl,
-while the style keeps the original requested direction, including Auto.
-For RTL, source start maps to pen end and source end to pen start. Iteration is
-in visual shaper output order, not increasing UTF-8 order. Offsets always refer
-to the full original string. Whitespace retains its advance even without ink.
-
-The explicit `LigatureCaretPolicy::ClusterBoundaries` treats complete shaped
-clusters as indivisible. `caret_at(byte_offset)` accepts only cluster boundaries;
-an interior character boundary returns `ShapedGeometryError::InsideCluster`
-with the enclosing range. Bytes inside a code point or beyond text length return
-`InvalidByteOffset`. Engine does not silently snap, subdivide a ligature evenly,
-or claim GDEF caret positions. The host chooses a returned cluster endpoint or
-keeps its separate approximate policy when editing inside a ligature is needed.
-Monotone-graphemes shaping clusters preserve the existing shaper default; they
-are not a complete Unicode grapheme-editing API.
-
-`selection(start..end)` validates both endpoints and returns whole-cluster spans
-in visual order, retaining logical ranges. Reversed logical ranges are errors;
-a valid empty range yields no spans. Empty text has no clusters and one caret at
-UTF-8 offset zero / pen `(0, 0)`. Nonempty input removed entirely by shaping
-(for example default ignorables in a sparse font without a space glyph) is kept
-as one zero-width source cluster with glyph range `0..0`. Both endpoint carets
-are at the origin; interior offsets still follow the cluster-boundary policy.
-For a horizontal highlight, use the min/max of
-the two caret x coordinates and host-selected ascent/descent/line-height metrics.
-This describes advances, not ink extents. The host still owns selection anchors,
-scrolling, hit-testing policy, paragraph bidi segmentation and native IME.
-
-Views borrow the originating immutable line and must be released before updating
-it. No additional geometry cache can become stale. Queries and complete traversal
-are O(glyph count), allocation-free; bulk editors should traverse once rather
-than call `caret_at` for every byte. Position endpoints are validated finite f32
-logical pixels. Cluster `advance()` subtracts endpoints in f64, avoiding overflow
-and further f32 subtraction rounding; accuracy is the shaped layout's numeric
-precision, not a promise of subpixel ink or interior-ligature geometry.
-
-The same immutable line can feed text rendering and editor overlays:
-
-```rust,no_run
-# #[cfg(feature = "fonts")]
-# fn editor_geometry(line: &sim_engine::ShapedLine, cursor_byte: usize,
-#     selection: std::ops::Range<usize>) -> Result<(), sim_engine::ShapedGeometryError> {
-let caret = line.caret_at(cursor_byte)?;
-let caret_position = caret.position();
-for cluster in line.selection(selection)? {
-    let start = cluster.start_caret().position();
-    let end = cluster.end_caret().position();
-    let left = start.logical_x().min(end.logical_x());
-    let right = start.logical_x().max(end.logical_x());
-    // Add the host's baseline/scroll transform and choose vertical font metrics.
-    println!("{:?}: {left}..{right}", cluster.byte_range());
-}
-# let _ = caret_position;
-# Ok(())
-# }
-# fn main() {}
-```
-
-For the bundled DejaVu Sans font, `office` contains an `ffi` cluster spanning
-UTF-8 bytes `1..4`: carets at 1 and 4 are available; 2 and 3 return `InsideCluster`.
-The byte at 1 in `q` followed by combining acute is also inside one cluster.
-This policy does not promise a caret at every Rust `char` boundary.
-
-Pen metadata increases `ShapedGlyph` storage. Existing glyph-count budgets still
-bound it and line/session `allocation_bytes()` counts the actual metadata
-capacity. Reusable session updates swap this geometry and resolved direction
-transactionally with the text; failures retain all prior geometry/provenance.
-No new dependency, feature, MSRV or raster behavior is introduced.
-
-Measure the named CPU workloads independently of a window/GPU:
-
-```bash
-cargo run --release --no-default-features --features fonts \
-  --example text_shaping_benchmark -- --iterations 1000
-```
-
-### Surface policy, preflight budgets and source diagnostics
-
-The default `StrictPortable` surface policy is unchanged. An application whose
-free camera routinely produces grazing/edge-on surfaces can explicitly select
-native rasterization:
-
-```rust
-use sim_engine::{Mesh3dRenderBudget, SurfaceRasterization3d};
-
-let budget = Mesh3dRenderBudget::new(0, 0, 0)
-    .with_surface_policy(SurfaceRasterization3d::Native)
-    .with_max_surface_triangles(200_000);
-```
-
-Pass this budget to `validate_scene3d_for_target` or
-`render_scene3d_to_target_with_budget`. Native keeps original indexed triangles
-and lets hardware clip them. It does not divide surface endpoints on the CPU,
-drop uncertain source triangles, or weaken overflow validation. Raster coverage
-at numerical boundaries is adapter-dependent. Display-edge clipping/extrusion
-remains independently validated and may still reject an object.
-
-`submitted_triangle_count` is the exact retained-plus-generated submission
-count, **not** the number of visible triangles. Outside retained indices count
-if submitted. `generated_object_count` describes objects replaced by canonical
-CPU clipping geometry. Native generates none and returns `None` from the CPU
-clipped/discarded-source count accessors; strict mode returns `Some(count)`.
-Budget failure occurs before generated staging reservation, uploads or target
-mutation, although bounded per-object preflight metadata may be allocated.
-
-For an error, `object_id`, `source_triangle_index`, `source_vertex_index` and
-`surface_reason` expose applicable source context without another clipping pass.
-Triangle indices refer to original index triples, not generated fans. A bad
-shared vertex is attributed to its first referencing source triangle; vertices
-with no surface reference retain vertex context. Camera/resource/aggregate
-capacity errors remain scene-level, and edge errors remain object-attributed.
-See the changelog for exhaustive-match and `Option` migrations from 0.3.0.
-
-### Application-supplied vertex colors
-
-`Mesh3dAttributes` accepts optional per-vertex linear RGBA colors and UVs without
-GPU dependencies. Attribute values are owned by the immutable source mesh;
-building it does not change any earlier CPU or retained GPU snapshot.
-
-```rust
-use sim_engine::{Color, Mesh3d, Mesh3dAttributes, Vec3};
-
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let attributes = Mesh3dAttributes::new().with_vertex_colors(vec![
-    Color::rgb(1.0, 0.0, 0.0),
-    Color::rgb(0.0, 1.0, 0.0),
-    Color::rgb(0.0, 0.0, 1.0),
-])?;
-let mesh = Mesh3d::with_attributes(
-    vec![Vec3::ZERO, Vec3::X, Vec3::Y],
-    vec![0, 1, 2],
-    Vec::new(),
-    attributes,
-)?;
-# let _ = mesh;
-# Ok(())
-# }
-```
-
-All channels must be finite and normalized to `0..=1`; unsupported HDR or NaN
-values return an error with the source vertex index instead of being clamped.
-When supplied, the color array must have exactly one entry per vertex, including
-vertices unused by the index list. Missing colors multiply by white and preserve
-the colorless rendering path. Explicitly supplied empty colors are not a valid
-attribute array for a nonempty mesh. Use `with_texture_coordinates` on the same
-descriptor to supply UVs as well.
-
-Colors interpolate perspective-correctly. RGB multiplies the surface color,
-optional sampled texture and texture-material tint in linear space. Strict CPU
-clipping carries colors with the same intersection parameter as positions/UVs;
-Native leaves this interpolation to the GPU. Mathematical-edge colors remain
-independent. Opaque deliberately ignores combined alpha and writes alpha one;
-Mask and Blend use the combined alpha as described below. Legacy texture
-creation still requires opaque texels; alpha-bearing textures use the explicit
-new creation path.
-
-Meshes without colors allocate no color buffer. Colored sources, uploads,
-generated clipping streams and dynamic-update scratch count the additional
-storage in their existing budgets. Restoration preserves the exact colors and
-reserved capacity; color attribute layout changes follow the same whole-bundle
-replacement contract as UV changes.
-
-### Alpha materials and surface sidedness
-
-`SurfaceStyle3d` now separates coverage from tint. Input colors are normalized
-straight-linear RGBA; texture bytes are sRGB RGBA8 with linear alpha. The shader
-multiplies surface color, vertex color, sampled texture and texture-material tint.
-Missing vertex colors or textures multiply by white.
-
-| Mode | Coverage | Depth |
-| --- | --- | --- |
-| `opaque(color)` | Ignores combined alpha; output alpha is one | Test and write |
-| `mask(color, cutoff)` | Discards combined alpha below cutoff; equality survives | Test and write for surviving fragments |
-| `blend(color)` | Uses combined alpha | Test, no write |
-
-```rust
-use sim_engine::{Color, SurfaceSidedness3d, SurfaceStyle3d};
-
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let solid = SurfaceStyle3d::opaque(Color::rgb(0.4, 0.6, 0.8))?;
-let cutout = SurfaceStyle3d::mask(Color::WHITE, 0.5)?;
-let ghost = SurfaceStyle3d::blend(Color::rgba(0.2, 0.8, 1.0, 0.35))?
-    .with_sidedness(SurfaceSidedness3d::FrontOnly);
-# let _ = (solid, cutout, ghost);
-# Ok(())
-# }
-```
-
-Two-sided rendering remains the default. `FrontOnly` retains projected
-counter-clockwise faces and culls back faces; it does not infer globally outward
-normals or fix reversed source topology. Transform scales remain positive.
-Sidedness does not remove explicit display edges.
-
-Mask cutoff must be zero or a normal finite value in `0..=1`; positive subnormal
-cutoffs are rejected rather than relying on backend flush-to-zero behavior.
-The comparison uses the filtered/interpolated alpha, not source texel coverage;
-Mask does not imply alpha-to-coverage or coverage-preserving mip filtering.
-
-For alpha-bearing image data use
-`renderer.create_texture3d_rgba8_with_alpha(width, height, pixels, budget)` and
-`TextureMaterial3d::with_alpha(&texture, sampling, tint)`. The legacy
-`create_texture3d_rgba8` and `TextureMaterial3d::new` retain their opaque-input
-validation. Transparent texels only create holes under Mask or transparency
-under Blend; an Opaque surface ignores their alpha. Legacy creation keeps one
-clamp-addressed mip level. Options add explicit mip generation, tile isolation
-and addressing options described below.
-
-Opaque and masked surfaces render first. Blend objects follow back-to-front,
-using the camera-forward distance of each transformed model-bounds center and
-insertion order for equal keys. This works for either camera projection and
-does not mutate `Scene3d::instances()` or object IDs. It is object-level sorting:
-intersecting/cyclic transparent surfaces and triangle order within one mesh can
-still produce incorrect overlap. It is not order-independent transparency,
-physical glass, refraction or a general translucent-section solution.
-
-Mathematical edges render last. Blend surfaces do not write the depth that
-classifies those edges; Mask holes likewise do not occlude them. Surviving
-masked fragments and opaque surfaces retain normal depth occlusion.
-
-`Scene3d::with_alpha_background(color)` opts into a normalized straight-alpha
-clear color; `with_alpha_background_and_budget` also accepts explicit scene
-limits. The old `new`/`with_budget` constructors still require opaque clears.
-Renderer targets store premultiplied color, including the clear, for use with
-existing target/frame composition. Do not premultiply the input colors yourself.
-Device and scene restoration preserve alpha texture data and material styles.
-
-Blend sorting uses bounded fallible staging before uploads or target clearing.
-Set `Mesh3dRenderBudget::with_max_sorting_bytes` to bound it; the preflight
-report's `sorting_capacity_bytes()` describes the active allocation, not retained
-mesh memory. Reused capacity can exceed fresh validation capacity while fitting
-the same budget. Scenes without Blend report zero active sorting; idle storage
-remains reusable and is counted in retained frame CPU memory.
-
-Manual inspection from a matching 0.4 checkout:
-
-```bash
-cargo run --release --example materials_3d
-cargo run --release --example materials_3d -- --acceptance
-```
-
-Use A or 1/2/3 to rotate material assignments across the three panels, C for
-sidedness, arrows to orbit, P for camera projection, Space to pause, R to reset,
-F5 for device recovery and Esc to exit. The window title labels the current
-panels. The acceptance mode requires 120 confirmed presents and exercises
-material, sidedness, projection and recovery transitions; it is not an FPS gate
-or a substitute for the automated pixel tests.
-
-### Normals, lighting and distance fog
-
-Lighting is opt-in and does not change the default scientific/stylized color
-path. Supply one nonzero model-space normal per source vertex through
-`Mesh3dAttributes::with_normals`; Engine robustly normalizes these directions
-but does not generate face normals or smoothing groups. Duplicate vertices
-along hard normal seams. Supplied arrays include unused vertices and must
-match the vertex count exactly; omission is different from an empty array.
-
-```rust
-use sim_engine::{AmbientLight3d, Color, DirectionalLight3d, Fog3d, Lighting3d,
-    Mesh3d, Mesh3dAttributes, SurfaceLighting3d, SurfaceStyle3d, Vec3};
-
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let attributes = Mesh3dAttributes::new().with_normals(vec![Vec3::Z; 3])?;
-let source = Mesh3d::with_attributes(
-    vec![Vec3::ZERO, Vec3::X, Vec3::Y], vec![0, 1, 2], vec![], attributes,
-)?;
-let style = SurfaceStyle3d::opaque(Color::rgb(0.5, 0.7, 0.9))?
-    .with_lighting(SurfaceLighting3d::Lambert)
-    .with_fog(true);
-let ambient = AmbientLight3d::new(Color::WHITE, 0.2)?;
-// World-space direction from the surface toward the light, not a position.
-let sunlight = DirectionalLight3d::new(Vec3::new(1.0, 2.0, 3.0)?, Color::WHITE, 0.7)?;
-let lighting = Lighting3d::new(ambient).with_directional(Some(sunlight));
-// Start is world distance; density has inverse-world-distance units.
-let fog = Fog3d::new(Color::rgb(0.15, 0.2, 0.3), 20.0, 0.025)?;
-# let _ = (source, style, lighting, fog);
-# Ok(())
-# }
-```
-
-Apply these values with `scene.set_lighting(lighting)` and
-`scene.set_fog(Some(fog))`. The default environment is white ambient at intensity
-one, no directional light and no fog; materials default to `Unlit` and
-`with_fog(false)`. `Lighting3d::with_directional(None)` removes the directional
-term; `scene.set_fog(None)` disables scene fog. These are ready visual settings,
-not Engine-owned light entities or simulation state.
-
-Light colors are normalized opaque linear RGB and intensities are finite in
-`0..=1`. The Lambert term uses the nonnegative dot product of the world normal
-and direction toward the light, plus ambient illumination. RGB is intentionally
-saturated to the normalized LDR range. Lighting multiplies the base
-surface/vertex/texture/material RGB; it never changes their combined alpha.
-Opaque, Mask and Blend keep the coverage/depth behavior described above.
-There is no PBR, specular reflection, refraction, shadowing or point-light array.
-
-Normals use inverse-transpose direction transport under nonuniform scale.
-The same unnormalized transformed attributes interpolate through Native and
-StrictPortable surfaces, then normalize in the fragment; an exactly cancelled
-interpolated normal receives ambient illumination only. Two-sided back faces
-flip the shading normal. `FrontOnly` still uses source winding for culling,
-not the supplied normals. Unusable transformed source normals fail before
-render submission when Lambert is active; `Unlit` does not evaluate them.
-
-Fog is applied after lighting to RGB using:
-
-```text
-amount = 1 - exp(-density * max(camera_forward_world_distance - start, 0))
-rgb = illuminated_rgb * (1 - amount) + fog_rgb * amount
-```
-
-This is distance along the camera's forward direction, not radial distance,
-clip W or normalized depth; orthographic cameras follow the same rule. Start
-and density must be zero or positive normal finite values. At/before the start,
-or at zero density, the original color is preserved. Very dense fog saturates
-without overflowing the shader product. `Unlit` materials can still opt into
-fog, or keep exact colors by opting out. Mathematical edges and the scene clear
-color are not lit or fogged. Fog does not cull geometry, reduce uploads or hide
-it from resource/submission budgets.
-
-Normal arrays and active environments survive scene restoration. Normal buffers
-participate in source/upload/generated-geometry budgets and dynamic whole-bundle
-copy-on-write. Updating a Lambert object must retain usable normals; change its
-style to Unlit before removing that attribute. No normal buffer is allocated
-for a legacy normal-less mesh.
-
-```bash
-cargo run --release --example lighting_3d
-cargo run --release --example lighting_3d -- --acceptance
-```
-
-The gallery compares Unlit/Lambert objects and fog-participating/control rows.
-L toggles sunlight, F fog, N nonuniform scale, M alpha mode, C sidedness and P
-projection. Use arrows to orbit, Space to pause, R to reset, F5 to recover and
-Esc to exit. The bounded acceptance run counts confirmed presents across these
-states and recovery; analytic GPU pixel tests separately verify the formulas.
-
-### Dynamic mesh revisions and capacity reuse
-
-Use `renderer.update_scene3d_mesh(&mut scene, object_id, new_source, budget)`
-to change one object's geometry. `new_source` is an already validated, nonempty
-`Mesh3d`; its construction stays in the host. Hide or remove an empty chunk.
-Object ID, transform, visibility, style and texture material are preserved.
-A textured material still requires source UVs; Lambert requires source normals.
-
-`DynamicMesh3dBudget::new(Mesh3dUploadBudget::default())` accepts explicit
-`with_minimum_capacity(vertices, indices, display_edges)` reserves. Indices
-are capacity counts, not triangles; unused capacity need not form whole triples.
-Final source/GPU/scratch limits and `with_peak_limits(recovery, gpu, staging)`
-bound nominal old/new overlap before writes. Peak limits cover this operation's
-two revisions, not unrelated host snapshots or opaque driver allocations.
-
-If the scene object uniquely owns every GPU buffer and the capacity/layout fits,
-the buffers are reused. If another scene object or an exported mesh/instance
-clone shares them, the update creates a separate complete bundle. After that
-detachment, later unique updates reuse capacity. Creating a snapshot with
-`scene.instance(id)?.mesh().clone()` deliberately restores copy-on-write behavior
-for the next update. CPU source snapshots do not by themselves prevent GPU reuse.
-
-Growth or adding/removing UV/color/normal layout also replaces the complete bundle, keeping
-unique allocation accounting correct. Synchronous validation/allocation errors
-preserve the prior drawable; GPU device loss follows the existing asynchronous
-recovery contract. Both `restore_mesh3d` and `restore_scene3d` preserve reserved
-buffer capacities, not just the current live topology.
-
-Every accepted update uploads all live positions, indices, UVs, colors, normals
-and display edges, even when the supplied source is unchanged. Partial mesh
-edits and an unchanged-source no-op are not promised by this path. The returned report
-separates uploaded/live bytes, reserved bytes, buffer allocations, alias
-detachment and scratch reuse. `mesh3d_update_scratch_bytes` and
-`clear_mesh3d_update_scratch` expose renderer-owned conversion storage, separate
-from `Scene3dStatistics` and `FrameCacheBudget`. Clear it before applying a
-smaller retained-scratch ceiling than an earlier update required.
-
-Compare identical prevalidated inputs through both update routes:
-
-```bash
-cargo run --release --example mesh3d_scene_benchmark -- \
-  --case immutable --objects 64 --side 32 --frames 120 --trials 3
-cargo run --release --example mesh3d_scene_benchmark -- \
-  --case dynamic --objects 64 --side 32 --frames 120 --trials 3
-```
-
-This changes one object per frame; the remaining objects share a static mesh.
-Initial detachment and scratch growth are reported during warmup, separately
-from steady-state allocation counts. Other cases include `repeated`, `outside`,
-and `host_hidden`, for example `--objects 1024 --side 1`. By default `outside`
-still submits the geometry; `host_hidden` explicitly hides the same distant
-objects. Version 0.4.1 adds an explicit `--culling on` Native comparison;
-it never infers host visibility from distance alone.
-
-All measured frames must be `Drawn`, source revision order is deterministic,
-and output changes abort measurement. The target stays 1280x720; actual surface
-size/DPI and adapter/presentation metadata are logged. CPU work excludes
-surface acquire; completed-batch wall FPS includes the final GPU completion
-drain. Neither is GPU execution time; the fixture requests separate bounded
-timestamp queries and matches them to measured report IDs where supported. Mesh
-upload/allocation counters exclude camera/composition resources; thread-local
-allocation counts include backend calls on that thread, not worker threads.
-Host source snapshot bytes overlap scene CPU bytes and must not be added to
-them. These diagnostics guide the 0.4.1 optimizations and future workload-specific
-work; they do not replace the release matrix.
-
-### Texture lifecycle and repeating tiles
-
-The default texture constructors preserve the old single-level contract.
-For reduced shimmering at distance, request a complete chain explicitly:
-
-```rust,ignore
-let options = Texture3dOptions::new()
-    .with_mipmaps(TextureMipmaps3d::Generate)
-    .with_alpha_preservation(true);
-let texture = renderer.create_texture3d_rgba8_with_options(
-    width, height, rgba8_pixels, ImageBudget::default(), options,
-)?;
-let material = TextureMaterial3d::with_alpha(
-    &texture, ImageSampling::Linear, Color::WHITE,
-)?
-.with_uv_transform(TextureUvTransform3d::new(
-    Vec2::new(8.0, 4.0), Vec2::new(-0.25, 0.125),
-)?)
-.with_address_mode(TextureAddressMode3d::Repeat);
-let textured_mesh = renderer.with_mesh3d_material(&mesh, &material)?;
-```
-
-UV transform order is `uv * scale + offset`. Zero scale selects a constant
-coordinate; negative scale mirrors the image, and negative coordinates repeat
-normally. The validated endpoint domain is bounded to +/-65536. Wrapping happens
-in the sampler, not through a discontinuous shader `fract`, so derivatives used
-for implicit LOD remain continuous. Linear sampling interpolates texels and mip
-levels; nearest sampling selects nearest texels/levels. No anisotropy is implied.
-
-Mip generation filters linear-light RGB with premultiplied-alpha weights, then
-stores straight sRGB RGBA8 again. NPOT levels include the entire preceding image;
-one-pixel axes remain one pixel. Fully transparent output has zero RGB. This
-avoids hidden RGB contaminating generated levels; it does not promise
-alpha-aware *base-level bilinear filtering*. Mask coverage is not preserved:
-thin cutouts can disappear under minification. These are explicit quality
-limitations, not a physically based material model.
-
-For an atlas, crop first, then generate the isolated tile's chain:
-
-```rust,ignore
-let tile = renderer.crop_texture3d_tile(
-    &atlas_texture, ImageTexelRect::new(tile_x, tile_y, tile_width, tile_height)?,
-    ImageBudget::default(), options,
-)?;
-// Use full 0..1 tile UVs and the same Repeat material settings above.
-```
-
-The cropped texture owns its pixels and does not follow later atlas edits.
-Each tile has independent mip storage/bindings, a deliberate memory/draw tradeoff.
-Generating a chain for a whole packed atlas is allowed as an ordinary image,
-but is **not** tile isolation. `region_coordinates` rejects a mipmapped image;
-an inset cannot repair neighbouring colours already mixed into lower levels.
-
-`mip_level_count`, `mip_level_size` and `mip_level_pixels` expose committed CPU
-levels. CPU recovery and nominal GPU byte counters include the entire chain,
-not just mip zero. Image limits and GPU dimensions are checked before chain
-creation. Restoring a texture/scene uploads the retained levels exactly.
-
-### Partial 3D texture updates
-
-`ImageTexelRect` uses physical source texels, not logical pixels or world units.
-The supplied byte slice starts at the patch origin; its exact length is
-`(height - 1) * bytes_per_row + width * 4`. Padding is allowed between rows.
-
-```rust,ignore
-let report = renderer.update_scene3d_texture_region(
-    &mut scene, object_id, ImageTexelRect::new(12, 8, 4, 4)?,
-    &patch_rgba8, 4 * 4, Texture3dUpdateBudget::default(),
-)?;
-println!("upload {} bytes, GPU copy {} bytes",
-    report.uploaded_bytes(), report.gpu_copy_bytes());
-```
-
-Use `update_texture3d_region(&mut texture, ...)` for a standalone handle; existing
-materials retain their previous immutable snapshot until explicitly rebound.
-The scene-owned variant updates one stable object ID and preserves all other
-objects/aliases. An unshared texture reuses its GPU allocation. A shared texture
-gets a new allocation, GPU copies of the old mip levels, then the patch uploads;
-it does not upload the unchanged base image from CPU memory. Material alpha
-policy, UV transform, addressing, sampling and tint survive rebinding/recovery.
-
-Every fallible validation and CPU preparation step precedes GPU writes. Failed
-rectangle/stride/alpha/budget checks leave CPU pixels, GPU pixels and scene
-accounting unchanged. Device loss remains an external GPU failure handled by
-the existing recovery contract, not a promise to roll back physical hardware.
-
-The no-mipmap path uploads only the patch. Version 0.4.0 regenerated/uploaded
-all lower levels. Version 0.4.1 instead follows the filter footprint
-through every mip and regenerates/uploads only affected rectangles, byte-for-byte
-equivalent to full filtering. This includes odd and one-texel-wide dimensions.
-`Texture3dUpdateBudget` separately limits upload, staging, peak recovery, peak GPU
-and GPU-copy bytes. Reports separate base/mip uploads, calls, GPU copies,
-submissions, allocations, regenerated texels and CPU preparation/encoding costs.
-In 0.4.1/0.4.2, CPU preparation cloned the complete recovery chain and scanned
-base alpha. In 0.5, a unique single-level texture reuses that recovery allocation:
-CPU copying is the packed input plus the patch written into retained pixels.
-Mipmapped and aliased edits keep complete transactional candidate preparation;
-an aliased update also copies all GPU levels. Alpha validation may still scan the
-base image when its previous contents were not fully opaque. Patch-sized copying
-does not imply patch-sized total CPU work.
-
-`Texture3dUpdateReport::cpu_copy_bytes` counts packed input, recovery patch and any
-complete candidate-chain clone. For a unique single-level 2x2 RGBA edit it is
-32 CPU bytes, with 16 uploaded bytes, independent of full image dimensions.
-It excludes filtering arithmetic, backend staging and caller rasterization.
-Queue uploads borrow candidate mip rows without separately packed mip rectangles.
-Staging bytes count packed base capacity plus nominal uploaded texels, not backend
-padding or driver RSS. Peak recovery counts the reused chain once; a separate
-candidate counts alongside the old chain.
-
-`Texture3d::content_id()` identifies storage lineage and accepted content revision
-without retaining a storage alias. Failed edits preserve it. Copy-on-write
-detachment uses a fresh lineage with the next revision; creation/restoration
-starts a fresh lineage at revision zero. Surface loss does not itself invalidate
-retained textures; logical-device replacement restores their complete CPU chain.
-
-Inspect the six-panel lifecycle gallery independently of benchmarks:
-
-```bash
-cargo run --release --example texture_lifecycle_3d
-cargo run --release --example texture_lifecycle_3d -- --acceptance
-```
-
-Top: identical mip-zero pixels with mipmaps disabled/enabled. Middle: an
-isolated atlas tile with positive/negative UV repetition. Bottom: a region-edited
-texture next to its unchanged immutable alias. `U` edits; `T` toggles repeat;
-`X` mirrors; `M` switches alpha mode; `L` lighting; `F` fog; `C` sidedness;
-`P` projection. Arrows orbit, wheel/`+`/`-` zoom, Space pauses, `R` resets the view,
-`F5` replaces/restores the logical device and Esc exits. The bounded acceptance
-mode exercises these states and requires confirmed Drawn frames; manual
-inspection remains separate from pixel-oracle qualification.
-The same recovery also restores four standalone meshes through
-the public API: transparent texels, alpha tint, signed/repeating UVs and an
-alpha-capable material whose current texture is opaque. It checks retained
-attributes/reserves, every CPU mip, alpha-image rebinding, background mutation
-and material removal without topology replacement. The mandatory GPU oracle
-separately reads the restored mip textures and rendered pixels on a new device.
-
-### Glyph atlases on arbitrary 3D surfaces (0.5)
-
-Prepare a `TextRun2d` with `TextAtlas2d` (optional `text`) or supply a host-shaped
-`GlyphAtlas2d`/`GlyphRun2d`. `create_texture3d_from_glyph_atlas` creates a bounded,
-alpha-capable, single-mip snapshot with exact CPU recovery pixels. Later atlas
-edits do not mutate existing snapshots. Use `atlas.source_for(glyph.glyph())` and
-`texture.region_coordinates(region)` to obtain inset UV corners, then build an
-arbitrary `Mesh3d::textured` from each glyph's destination or a consumer-generated
-page surface. The helper owns no page, book, layout or simulation semantics.
-
-Use `TextureMaterial3d::with_alpha` with explicit `ImageSampling::Nearest` for
-pixel text or Linear for filtered glyph coverage. Surface Mask gives depth-writing
-cutouts; Blend retains fractional coverage with the usual no-depth-write and
-object-sorting limitations. Default interpolation is perspective-correct. Packed
-atlas mipmaps are deliberately absent; isolate tiles before requesting mipmaps.
-Keep transparent padding around atlas glyphs to avoid adjacent glyph filtering.
-The source atlas and snapshot have independent memory budgets and recovery.
-Scene restoration restores the committed snapshot without the original font/atlas.
-`cargo run --features text --example layered_3d` demonstrates host-owned curved glyph topology.
-
-### GPU diagnostics and the full changing-scene matrix
-
-GPU timestamps are opt-in and require only the adapter's `TIMESTAMP_QUERY`
-feature. Enabling them is not a device requirement on unsupported adapters:
-
-```rust,ignore
-let options = WgpuRendererOptions::new(present_mode, scale_factor)?
-    .with_gpu_timing(true);
-// Initialize with these options, then render normally.
-let submitted_id = report.gpu_timing_id();
-for sample in renderer.collect_gpu_timings().samples() {
-    // Match the ID to the exact submitted Scene3d/FrameComposer report.
-    println!("{:?} {:?}: {:?}", sample.id(), sample.source(), sample.elapsed());
-}
-```
-
-`GpuTimingStatus` distinguishes Disabled, Unavailable and Enabled. Samples cover
-the named GPU render pass, not CPU preflight, texture transfers, query resolution,
-queue waits, monitor scanout or total GPU utilisation. The fixed eight-slot ring
-uses 16 query indices and 256 nominal buffer bytes; backend/query bookkeeping
-is additional. Each submitted reading copies 16 bytes. Collection polls once
-without waiting, returns at most eight samples and allocates no result vector.
-Never match by arrival order. A full ring drops diagnostics, not drawing;
-`gpu_timing_statistics` exposes losses, mapping/interval failures, pending slots,
-readback bytes and CPU collection cost. Recovery discards old pending results.
-Zero duration can mean work below timer resolution; Unavailable is never zero.
-
-`Mesh3dRenderReport::preflight_duration` and `staging_upload_duration` split the
-legacy combined `upload()` CPU interval. `encode_submit` stays CPU time.
-The diagnostic example reports these separately from acquisition and GPU samples:
-
-```bash
-cargo run --release --all-features --example mesh3d_scene_benchmark -- \
-  --case texture_update --policy native --objects 256 --frames 60 --trials 3
-SIM_ENGINE_REQUIRED_ADAPTER_PCI_BUS_ID=0000:01:00.0 \
-  ./scripts/mesh3d_diagnostics_matrix.sh
-```
-
-Replace the PCI address with the adapter being qualified. The matrix takes a
-read-only exact-commit source snapshot and records its executable hash. It
-rejects source changes before publishing a uniquely named result directory;
-failed `.pending` logs remain available. Direct example runs without this
-wrapper are labelled unverified working-tree runs, not exact-SHA evidence.
-
-Fixtures include shared/distinct resources; mostly outside/host-hidden/crossing
-geometry under Native and StrictPortable; immutable/dynamic chunk updates;
-capacity growth; repeated mipmapped tiles; Mask/Blend; region updates; changing
-pre-shaped labels. Growth deliberately creates a fresh small mesh before a
-larger update each frame and counts **both** allocations/uploads. Native
-hardware-clipping totals are reported as unobserved rather than fabricated CPU
-culling. The prepared-label fixture performs no measured reshaping; the separate
-CPU shaping benchmark measures that cost.
-
-Every measured attempt must return Drawn. Slow trials are printed independently;
-skips/output transitions fail the attempt instead of inflating throughput.
-Warmup, diagnostics losses, end-of-trial drain and retained/shared accounting
-are explicit. On timestamp-capable devices, every measured frame must have both
-matched pass samples before a trial qualifies; incomplete readings remain in
-failed-attempt logs, not a successful GPU percentile baseline. Unsupported
-devices explicitly report Unavailable. Query instrumentation adds overhead and is off by default in
-applications. This matrix supplies platform-specific baselines for 0.4.1,
-not a universal 60/100 FPS promise or a replacement for existing release gates.
+Integration and engineering guide for **Sim;Engine 0.6.1**. This documentation
+patch preserves the 0.6.0 rendering API and behavior. Use a registry dependency
+for the release or a path dependency when developing against a local checkout.
+
+Start with the task you need:
+
+| Task | Read |
+| --- | --- |
+| Draw your first window | [Installation](#2-installation-and-features), [first frame](#first-frame), then [frame model](#3-frame-model) |
+| Choose streaming, retained or batched drawing | [Rendering path selector](#10-select-a-rendering-path) |
+| Combine UI, fields and 3D views | [Composition](#one-composed-frame) and [targets](#13-targets-composition-and-trails) |
+| Add text or editor geometry | [Fonts and text](#loading-ttfotf-fonts-optional-text-feature) and [CPU shaping](#cpu-shaping-without-gpu-dependencies) |
+| Draw dense points, segments and labels | [Compact primitives and label batches](#042-dense-2d-rendering) |
+| Use transparent windows | [Native transparency](#transparent-native-windows-06) |
+| Update retained 3D meshes and textures | [Retained 3D](#14-retained-3d-stereometry) |
+| Handle resize, device loss and resource ownership | [Initialization](#8-initialize-and-configure-the-renderer) and [recovery](#15-recovery) |
+| Measure cost or debug rejection | [Reports](#9-render-reports-and-errors), [performance](#16-performance-guidance) and [known boundaries](#28-known-boundaries) |
+| Work on the library | [Engineering reference](#part-ii-engineering-reference) and [verification](#29-verification-and-contribution-gate) |
+
+Linux/Vulkan is the release-gated platform/backend. Rust 1.90 is the minimum
+supported version. See the [changelog](CHANGELOG.md) for migration history and
+the [archived 0.3 guide](https://github.com/lexawhatt/Sim-Engine/blob/v0.3.0/DOCUMENTATION.md)
+for older integrations. Generate exact signatures and error variants with
+`cargo doc --all-features --no-deps --open`.
 
 ## Part I: Integration Handbook
+
 
 ### 1. Scope
 
@@ -1304,18 +51,29 @@ submit GPU work, without normally waiting for its completion.
 
 ### 2. Installation and features
 
+The snippets below select version 0.6.1. For local development, replace the
+registry dependency with:
+
+```toml
+sim-engine = { path = "../Sim-Engine" }
+```
+
+Adjust the path relative to the consuming crate's `Cargo.toml`. Add
+`features = ["text"]` only when you need font-backed GPU text. Pin a tested
+`rev` for Git dependencies and keep the consumer lockfile.
+
 The default feature set includes the `wgpu` backend:
 
 ```toml
 [dependencies]
-sim-engine = "0.6.0"
+sim-engine = "0.6.1"
 ```
 
 Use the CPU-side visual-state APIs without GPU dependencies:
 
 ```toml
 [dependencies]
-sim-engine = { version = "0.6.0", default-features = false }
+sim-engine = { version = "0.6.1", default-features = false }
 ```
 
 | Configuration | Provides |
@@ -1328,7 +86,7 @@ sim-engine = { version = "0.6.0", default-features = false }
 For CPU fonts without GPU dependencies:
 
 ```toml
-sim-engine = { version = "0.6.0", default-features = false, features = ["fonts"] }
+sim-engine = { version = "0.6.1", default-features = false, features = ["fonts"] }
 ```
 
 Window creation is deliberately outside the crate. The host may use `winit`,
@@ -1338,6 +96,21 @@ as the examples do, or another framework that can provide a compatible
 `ParticleInstance2d` is part of the renderer-independent core. Hosts can
 generate and benchmark particle visual state without compiling `wgpu`.
 `ParticleField2d`, GPU upload, culling, and drawing require the renderer.
+
+#### First frame
+
+From the repository checkout:
+
+```sh
+cargo run --example first_frame
+```
+
+[first_frame.rs](examples/first_frame.rs) is a small complete winit host: it
+creates a window and renderer, draws one scene, forwards physical size/DPI
+changes, installs the pre-present callback and skips zero-sized windows.
+It exits on rendering errors so the first example keeps its ownership visible;
+production applications should add the [recovery policy](#15-recovery).
+The larger `demo` and `ui_demo` examples exercise multiple rendering paths.
 
 ### 3. Frame model
 
@@ -1884,21 +657,25 @@ truthfully; invalid initial, target, or intermediate state returns
 
 ### 8. Initialize and configure the renderer
 
-```rust,ignore
+```rust,no_run
+use std::sync::Arc;
 use sim_engine::{RendererPresentMode, WgpuRenderer, WgpuRendererOptions};
+use winit::window::Window;
 
-let options = WgpuRendererOptions::new(
-    RendererPresentMode::Vsync,
-    window.scale_factor(),
-)?;
-let mut renderer = WgpuRenderer::new_with_options(
-    window.clone(),
-    window.inner_size().width.max(1),
-    window.inner_size().height.max(1),
-    options,
-).await?;
-let notify_window = window.clone();
-renderer.set_pre_present_notify(move || notify_window.pre_present_notify());
+async fn create_renderer(window: Arc<Window>)
+    -> Result<WgpuRenderer, Box<dyn std::error::Error>>
+{
+    let options = WgpuRendererOptions::new(
+        RendererPresentMode::Vsync,
+        window.scale_factor(),
+    )?;
+    let size = window.inner_size();
+    let mut renderer = WgpuRenderer::new_with_options(
+        window.clone(), size.width, size.height, options,
+    ).await?;
+    renderer.set_pre_present_notify(move || window.pre_present_notify());
+    Ok(renderer)
+}
 ```
 
 `RendererPresentMode::Vsync` requests FIFO. `NoVsync` requests the fastest
@@ -1923,8 +700,148 @@ Immediate presentation deliberately omits the callback and remains suitable
 for explicit uncapped diagnostics. The callback survives logical-device
 recovery; call `clear_pre_present_notify` if the host window is replaced.
 
-`renderer.wait_for_gpu_idle()` is for bounded benchmarks and controlled
-readback. Waiting every interactive frame destroys CPU/GPU overlap.
+`renderer.wait_for_gpu_idle()` blocks without a caller-configurable timeout.
+Reserve it for controlled synchronization; waiting every interactive frame
+destroys CPU/GPU overlap. It does not provide a bounded recovery deadline.
+
+<a id="transparent-native-windows-06"></a>
+
+#### Transparent native windows
+
+The host forwards the typed alpha policy when constructing its renderer and
+owns native window creation, input policy and placement. GPU alpha selection
+does not create a transparent native window by itself.
+
+Create the host window with native transparency enabled **before** creating its
+surface. For winit 0.30, the essential integration is:
+
+```rust,ignore
+let window = Arc::new(event_loop.create_window(
+    Window::default_attributes().with_transparent(true),
+)?);
+let size = window.inner_size();
+let options = WgpuRendererOptions::new(
+    RendererPresentMode::Vsync, window.scale_factor(),
+)?
+.with_surface_alpha(RendererSurfaceAlpha::Transparent)
+.with_surface_alpha_budget(RenderTargetBudget::new(
+    64 * 1024 * 1024, 128 * 1024 * 1024,
+));
+let mut renderer = WgpuRenderer::new_with_options(
+    window.clone(), size.width, size.height, options,
+).await?;
+let notify = window.clone();
+renderer.set_pre_present_notify(move || notify.pre_present_notify());
+let mut frame = renderer.begin_frame(
+    Color::rgba(0.0, 0.0, 0.0, 0.0), FrameBudget::default(),
+)?;
+// Add ordinary screen scenes, glyph runs, images or offscreen targets here.
+let report = frame.present()?;
+```
+
+The complete compilable example includes a retained font atlas, an RGBA image,
+translucent overlapping panels, a line and offscreen composition:
+
+```sh
+cargo run --features text --example transparent_overlay
+cargo run --features text --example transparent_overlay -- --acceptance
+cargo run --features text --example transparent_overlay -- --acceptance --opaque
+```
+
+Place the example over a contrasting ordinary application and inspect the empty
+background, text edges, image border and panel overlaps. `R` replaces the logical
+device and restores retained resources; `Esc` closes the window. `--acceptance`
+requests a real window resize, checks rejected-resize preservation, restores the
+device and requires confirmed surface presents. `--hold` leaves its result visible.
+`--require-scale` additionally requires an actual compositor-provided scale change
+within 50 seconds; move the window to a differently scaled output or use an isolated
+nested compositor. A changed host scale value alone is not native HiDPI evidence.
+The example neither requests topmost placement nor passes input through its window.
+
+For a repeatable isolated KDE/Wayland resize/HiDPI/recovery check of both transparent
+and opaque modes, pin the GPU and choose a new evidence directory:
+
+```sh
+SIM_ENGINE_REQUIRED_ADAPTER_PCI_BUS_ID=0000:01:00.0 \
+    ./scripts/transparent_surface_gate.sh /path/to/new-alpha-evidence
+```
+
+This requires KWin, kscreen-doctor, qdbus6 and dbus-run-session. It changes only a
+nested compositor's output scale, preserves original logs/source hashes, and
+qualifies the current working source rather than a release. Its virtual output
+does not replace visually inspecting transparency over an ordinary desktop app.
+
+
+##### Alpha selection and diagnostics
+
+`RendererSurfaceAlpha::Opaque` is the default. It explicitly selects
+`RendererSurfaceAlphaMode::Opaque`; existing opaque RGB blending and clear behavior
+remain unchanged. `Transparent` prefers `PreMultiplied`, then `PostMultiplied`.
+Neither `Auto` nor `Inherit` establishes the requested contract.
+`RendererInitError::UnsupportedSurfaceAlpha { requested }` reports lack of support
+at initialization or recovery. There is no automatic opaque fallback. Transparent
+output selects RGBA8/BGRA8 formats, preferring sRGB over Unorm; lack of a compatible format returns
+`UnsupportedTransparentSurfaceFormat`.
+
+Record `renderer.diagnostics()` including `requested_surface_alpha()`,
+`surface_alpha_mode()` and `surface_alpha_allocation_bytes()`, plus adapter PCI ID,
+driver/backend, surface format/sample count, physical size and scale. Matching
+getters also exist directly on `WgpuRenderer`. These describe GPU configuration;
+they do not prove that the host window or compositor honors transparency.
+
+##### Color representations
+
+| Boundary | RGB | Alpha |
+| --- | --- | --- |
+| Public `Color`, tints, clears | Straight linear-light RGB | Linear, normalized 0..1 |
+| Image/glyph input bytes | Straight sRGB RGB, decoded on sampling | Linear coverage/opacity |
+| Composition/MSAA/offscreen attachments | Premultiplied in linear light; sRGB attachments encode those values for storage | Source-over accumulated alpha |
+| Native PreMultiplied buffer | Unpremultiply linear RGB, encode sRGB, multiply encoded RGB by alpha | Accumulated alpha unchanged |
+| Native PostMultiplied buffer | Unpremultiply linear RGB, encode sRGB | Accumulated alpha unchanged |
+
+Do not premultiply public colors or input image bytes. Transparent clear colors
+are premultiplied once before clearing. Ordinary fragment outputs use straight
+linear color with source-over blending; intermediate-target composition recovers
+straight color before the blend multiplication. Fully transparent output stores
+zero RGB. The final native conversion runs after MSAA resolve and writes with
+blending disabled. It compensates an sRGB attachment's automatic encoding so
+premultiplication is applied in electrical space, as required by
+[Wayland buffer representation](https://wayland.app/protocols/color-representation-v1).
+Offscreen capture continues to expose the intermediate representation, not native
+window bytes. Desktop color management and composition are compositor concerns.
+
+##### Lifetime, memory and recovery
+
+Keep the native window alive for the surface lifetime, install the pre-present
+callback, forward resize/DPI events using `resize_with_scale_factor`, and skip
+rendering while the host window is minimized. Resize keeps the selected alpha
+mode. Same-size reconfiguration reuses attachments. Recovery rechecks capabilities
+and recreates conversion resources before installing the replacement device;
+returned errors preserve previous configuration and resource identities. A lost
+old device is not made usable by rejecting a replacement. Existing renderer error
+handling and explicit restoration of images, glyphs and targets still apply.
+
+`with_surface_alpha_budget(RenderTargetBudget)` bounds nominal conversion-source
+and MSAA attachment storage: `width * height * 4 * (1 + samples)` with MSAA, or
+`width * height * 4` without it. Defaults are 256 MiB final and 512 MiB old-plus-new
+peak. These are admission limits, excluding swapchain storage, fixed pipeline
+metadata and backend-retained in-flight allocations. No new CPU staging/upload is
+needed each frame. Resize/recovery budgets include old/new overlap and reject
+before committing new size, scale or device. Opaque mode allocates no conversion
+texture and does not use this budget. GPU allocation/device faults follow the
+existing wgpu error model; admission is not an allocation-success guarantee.
+
+Surface FrameComposer output adds three generated vertices, one draw and one
+render pass. FrameBudget includes the vertices/draw; FrameReport and draw statistics
+report the extra work. Source counts remain host-item counts. Existing optional
+GPU timestamps measure the composition pass and exclude final native encoding;
+CPU encoding/submission timing includes both. Offscreen composition uses one pass
+and never performs the native conversion.
+
+Linux/Vulkan with KDE/Wayland is the validation target. A supported GPU alpha mode
+alone does not qualify a compositor, driver, Windows, macOS, HDR or other Linux
+configuration. Transparent content does not imply always-on-top placement, global
+hotkeys, input passthrough or access to another application's data.
 
 ### 9. Render reports and errors
 
@@ -2008,20 +925,73 @@ Error-handling rules:
 | Workload | API | Expected update cost |
 | --- | --- | --- |
 | Small changing scene | `Scene` + `render_with_metrics` | validate, tessellate, upload every frame |
+| Fixed-screen UI shapes | `ScreenScene` / `PreparedScreenScene` | logical-pixel geometry; retain unchanged content |
+| Dense solid circles, independent round lines and rectangles | `ScreenPrimitiveBatch2d` | retain compact instances; update changed batches after projection changes |
 | Static shapes, moving camera | `PreparedScene` | prepare once, update camera per frame |
 | Frequently changing triangles | `DynamicMesh2d` | upload ready triangle data |
 | Images or atlas sprites | `Image2d` + `ImageBatch2d` | retain pixels and instances; update dirty regions |
+| Font-backed labels (`text`) | `TextAtlas2d` + `TextRun2d` | shape/rasterize on content changes; retain runs |
+| Many placements from one glyph atlas | `GlyphBatch2d` | batch adjacent compatible placements without reordering clips/content |
 | Host-shaped text | `GlyphAtlas2d` + `GlyphRun2d` | retain atlas/run; one quad per glyph |
 | Many circles or points | `ParticleField2d` | cull, budget, compact, instanced draw |
 | Dense scalar grid | `ScalarFieldTexture` | texture update and heatmap shader |
 | Field plus particle overlay | `render_layered_visualization` | one encoder and one queue submission |
+| Mixed ordered sources | `FrameComposer` | validate and compose a complete frame before presentation |
 | Stereometry solids | `Mesh3d` + `Scene3d` | retained topology and per-object transforms |
+
+<a id="05-integration-guide"></a>
+<a id="04-integration-guide"></a>
+
+#### Advanced integration recipes
+
+Use the [installation instructions](README.md#installation) to select 0.6.1
+or a local checkout.
+All existing feature boundaries remain: CPU geometry in `fonts`, renderer APIs
+in `wgpu`, and font-backed GPU text in `text`. MSRV remains Rust 1.90.
+
+| Need | Public entry point | Contract |
+| --- | --- | --- |
+| Different 3D shading resolutions with shared visibility | `create_layered_target3d`, `render_layered_scene3d` | [Layered passes and effects](#independent-resolution-3d-passes-05) |
+| Observable allocation, resize and device replacement | `RenderTargetBudget`, target replacement methods | [Target lifecycle](#13-targets-composition-and-trails) |
+| Final composition capture and content correlation | `FrameComposer::render_to_target`, `capture_render_target` | [Composition and capture](#complete-composition-and-bounded-capture) |
+| Bounded texture edits without a full CPU image copy when unique/single-mip | `update_texture3d_region`, `update_scene3d_texture_region` | [Region updates and diagnostics](#partial-3d-texture-updates) |
+| Text mapped onto host-generated 3D surfaces | `create_texture3d_from_glyph_atlas` | [Atlas snapshots](#glyph-atlases-on-arbitrary-3d-surfaces-05) |
+| Exact cluster-aligned insertion/selection positions | `ShapedLine::clusters`, `caret_at`, `selection` | [Editor geometry](#exact-shaped-cluster-editor-geometry-05) |
+
+For a windowed application, integrate these calls into its existing renderer
+owner and frame loop. That owner retains targets, handles resize/device recovery,
+orders 3D and UI passes, and records draw/presentation outcomes. Engine does not
+require a second window host, input loop or application-specific scene model.
+
+The important limits are explicit: independent 3D layers accept Opaque/Mask;
+Blend/edges require the appropriate subsequent native path. Snap and affine UVs
+require Native rasterization. Capture verifies target pixels rather than desktop
+scanout. Exact text insertion uses complete shaping-cluster boundaries rather
+than inferred interior-ligature positions. Detailed rejection and recovery rules
+are in the linked contracts.
+
+Choose one resource lifetime per workload: build visual state, prepare/upload
+when it changes, then reuse it while drawing. Updating the crate alone does not
+convert streaming geometry into retained resources. The sections below describe
+current contracts; version-specific migration notes live in the changelog.
 
 #### Prepared scenes
 
-```rust,ignore
-let prepared = renderer.prepare_scene(&scene)?;
-let report = renderer.render_prepared_with_metrics(&prepared, &camera)?;
+```rust,no_run
+use sim_engine::{Camera2d, PreparedScene, RenderReport, Scene, WgpuRenderer};
+
+fn prepare(renderer: &WgpuRenderer, scene: &Scene)
+    -> Result<PreparedScene, Box<dyn std::error::Error>>
+{
+    Ok(renderer.prepare_scene(scene)?)
+}
+
+fn draw(renderer: &mut WgpuRenderer, prepared: &PreparedScene, camera: &Camera2d)
+    -> Result<RenderReport, Box<dyn std::error::Error>>
+{
+    // Call each frame; keep the result of prepare() while geometry is unchanged.
+    Ok(renderer.render_prepared_with_metrics(prepared, camera)?)
+}
 ```
 
 Preparation captures geometry, background, clips, draw batches, and a CPU
@@ -2143,6 +1113,223 @@ Use `ImageBatchBudget::RETAINED_BYTES_PER_SPRITE` and
 `GPU_BYTES_PER_SPRITE` when sizing exact capacities instead of hard-coding the
 private GPU layout; empty batches still own one minimum GPU buffer slot.
 
+<a id="042-dense-2d-rendering"></a>
+
+#### Dense screen primitives and label batches
+
+The additions below are opt-in and additive. Existing `Scene`, `ScreenScene`,
+`PreparedScene` and text APIs keep their contracts. An ordinary scene still
+supports gradients, shadows, joined/dashed/marked strokes and arbitrary cameras;
+the compact path is deliberately narrower, not a replacement for these styles.
+Updating a dependency does not automatically convert streaming commands or
+individual glyph submissions. Adopt the new paths at the host's rendering bridge:
+
+1. Keep reusable ordinary geometry in `PreparedScene`. Use
+   `ScreenPrimitiveBatch2d` for compatible dense points/independent segments.
+2. Group adjacent same-atlas labels into `GlyphBatch2d` without moving them
+   across other painter-order content. Keep independent panel clips.
+3. Retain both resources across idle frames. Update only dirty batches on point
+   drag; update projected screen geometry and labels after camera pan/zoom.
+4. Record update reports separately from composed-frame metrics. Requalify the
+   consumer's complete input-to-present workload, not only this Engine fixture.
+
+##### Compact screen primitives
+
+`ScreenPrimitiveBatch2d` retains solid circles, independent round-capped lines
+and square-cornered rectangles. Every primitive uses a 64-byte instance and a
+six-vertex quad. The shader evaluates the circular boundary analytically, so a
+small point and a large circle do not require different polygon segment counts.
+MSAA evaluates coverage at each sample; single-sample offscreen targets use
+binary edge coverage. This removes polygon approximation, not raster sampling.
+
+Positions, widths and captured clips are viewport-local logical pixels with
+positive Y downward. Project world positions through `Camera2d::world_to_screen`
+in the host when constructing screen-space visual state. With a flat 2D
+projection, scale world radii by camera zoom but keep a logical stroke width
+unchanged. A tilted projection turns a world circle into an ellipse, which this
+circle API does not represent. Likewise, use the compact rectangle only when
+its projected sides are screen-axis-aligned. Keep tilted circles, rotated
+rectangles and other unsupported projected shapes in `Scene`/`PreparedScene`;
+do not approximate them by a compact circle or axis-aligned bounding box. This
+explicit conversion does not move simulation or mathematical construction logic
+into the renderer.
+
+```rust,no_run
+use sim_engine::{Color, FrameBudget, FramePassOptions, LogicalPixels,
+    LogicalScreenPosition, ScreenPrimitive2d, ScreenPrimitiveBudget, WgpuRenderer};
+
+fn draw(renderer: &mut WgpuRenderer) -> Result<(), Box<dyn std::error::Error>> {
+    let primitives = [
+        ScreenPrimitive2d::circle(LogicalScreenPosition::new(40.25, 30.5),
+            LogicalPixels::new(3.0)?, Color::WHITE)?,
+        ScreenPrimitive2d::round_line(LogicalScreenPosition::new(20.5, 60.0),
+            LogicalScreenPosition::new(120.25, 80.5), LogicalPixels::new(2.0)?,
+            Color::rgb8(80, 200, 255).with_alpha(0.5))?,
+    ];
+    let batch = renderer.create_screen_primitive_batch(
+        &primitives, ScreenPrimitiveBudget::default())?;
+    let mut frame = renderer.begin_frame(Color::BLACK, FrameBudget::default())?;
+    frame.draw_screen_primitive_batch(&batch, FramePassOptions::new(0))?;
+    let _report = frame.present()?;
+    Ok(())
+}
+```
+
+Retain the batch between frames. `update_screen_primitive_batch` reuses adequate
+CPU/GPU capacity and skips instance writes when data is unchanged. The update
+report owns these upload bytes: they are not uploads performed by the later
+frame. Its CPU work also happens outside the frame's preparation interval.
+Use smaller batches for independently changing regions, but do not reorder
+translucent objects. Only adjacent equal clips merge; a batch remains one ordered
+frame item. Use multiple items to interleave primitives and text.
+
+`ScreenPrimitive2d::from_screen_scene` converts compatible scenes atomically.
+Unsupported styles report a command index instead of silently losing a shape.
+Adjacent capsules are independent lines, not a polyline-join implementation.
+Colors must be normalized linear RGBA. Degenerate or non-portable inputs are
+rejected, and viewport-dependent arithmetic is checked before drawing. Geometry
+proofs are bounded, tied to the owned snapshot, exact camera-uniform bytes and
+destination scale; changed geometry or source precision invalidates them, while
+clips cannot change shader positions. Constructors return
+`ScreenPrimitiveError::PrecisionLimit` when source conversion and fragment
+arithmetic cannot meet the precision envelope. Drawing additionally requires
+the combined source/transform bound to fit within **0.25 physical pixels** at
+the actual destination density; otherwise it returns
+`RendererFrameError::InvalidGeometryTransform` before submission. This bound
+concerns the mathematical boundary, not antialiasing: pixels intersecting the
+boundary still depend on the target's sample count. Extreme finite coordinates
+are not a promise of subpixel accuracy, and accepted construction alone is not
+a promise that every later target scale is representable.
+
+`ScreenPrimitiveBudget` limits primitive count, retained CPU capacity, GPU
+capacity and per-update payload. Growth may overlap old and new allocations,
+bounded by twice the respective resident limits; caller input storage and driver
+internals are excluded. `retained_cpu_bytes()` and `gpu_buffer_bytes()` expose
+actual owned capacities. Frame budgets additionally charge referenced work and
+deduplicate repeated references to a resource. No work is dropped to fit a limit.
+
+After device replacement call `restore_screen_primitive_batch`; no source
+scene is needed. The restored batch starts with fresh device identity and proof
+state. `render_screen_primitive_batch_to_target` uses explicit
+`PhysicalPerLogical` density and an optional positioned logical viewport,
+independent of the window DPI. Like other offscreen submissions, its `Drawn`
+does not mean a surface was presented. This direct target method does not expose
+GPU timestamp samples; composed surface frames do.
+
+##### Preparation and adapter diagnostics
+
+The preparation interval historically named `metrics.tessellation()` includes
+numeric/topology validation and retained draw preparation, not only triangle
+generation. Composed frames now expose `metrics.preparation()` with four
+non-overlapping calling-thread durations: `tessellation()`,
+`geometry_validation()`, `retained_draws()`, and `other()`. Their `total()` equals
+the existing preparation interval. Other rendering paths return `None` rather
+than reporting unsupported substages as zero. Uploads and acquisition remain
+separate; neither a CPU duration nor a surface wait is hardware GPU execution.
+
+`WgpuRenderer::diagnostics()` returns an allocation-free borrowed snapshot of
+the selected adapter/backend/driver, vendor/device IDs, physical PCI address
+when available, DPI, physical surface size, format, sample count, and actual
+present mode. Record this context with host-level measurements. Obtain a new
+snapshot after resizing, changing scale, or replacing the logical device; do
+not infer the adapter from the list of GPUs installed in the machine.
+
+The existing opt-in GPU timestamps remain asynchronous. Correlate sample IDs
+with submitted `FrameReport`s, report missing samples, and keep acquisition and
+host scene construction separate from GPU pass time. The new diagnostics do
+not add a synchronous GPU readback to normal rendering.
+
+##### Reproduce the dense workload
+
+The benchmark uses 19 geometry commands and three already-shaped four-glyph
+labels per construction, distributed across 24 clipped regions. It runs idle,
+camera pan, zoom and single-construction drag phases. Domain construction and
+font shaping are outside this fixture; projection, resource updates, frame
+composition and renderer work are measured. Individual raw samples distinguish
+host updates, numeric proofs, uploads, surface acquisition and asynchronous GPU
+execution. An unavailable timestamp or skipped frame is not a successful sample.
+
+```bash
+cargo run --release --all-features --example dense_scene_benchmark -- \
+    --constructions 500 --mode analytic --labels batch \
+    --frames 120 --trials 3 --warmup 20 --require-gpu --recovery
+```
+
+Compare `--mode streaming --labels runs` with the retained paths; use
+`--mode prepared` for ordinary retained geometry and `--labels off` to isolate
+geometry. Keep visual inputs, physical adapter and measurement conditions fixed.
+A baseline capacity failure is reported as a failure, not as a smaller workload
+or a dropped-geometry success. The normal diagnostic run reports distributions
+without claiming the target was met. `--maximum-ms 16.67` additionally requires
+each warm phase/trial's end-to-end p95 to meet that threshold.
+
+On a clean committed checkout, `scripts/dense_scene_benchmark_matrix.sh
+--acceptance` runs the fixed 100/500/2000 analytic-plus-batched-label reference
+workload in an isolated 1280x800, scale-1 KWin compositor. Set
+`SIM_ENGINE_REQUIRED_ADAPTER_PCI_BUS_ID` to the physical Vulkan adapter being
+qualified. The Linux release wrapper obtains this identity from its surface
+probe and runs this gate in addition to semantic, HiDPI and existing performance
+checks. Successful evidence includes the exact source, binary hash, raw trials,
+GPU correlation, recovery and resource counters. It is not a promise that an
+arbitrary application or different GPU achieves 60 FPS.
+
+The reference gate requests `NoVsync` and records the actual selected mode
+(Immediate on the measured NVIDIA reference). Use `--vsync` for a separate
+presentation-cadence diagnostic. FIFO/compositor scheduling and format selection
+can differ: the development FIFO/BGRA 2000-construction probe showed roughly
+29-30 ms pan/zoom p95, despite the separate Immediate/RGBA reference meeting
+16.67 ms in every trial. Both ran on the same physical GPU in separate isolated
+KWin instances. This is not a controlled present-mode-only comparison, nor a
+claim of locked 60 FPS for the consumer's original Vsync application. Preserve
+those contexts and acquisition costs instead of relabeling one as the other.
+
+##### Many prepared labels on one atlas
+
+`GlyphBatch2d` snapshots several already-prepared `GlyphRun2d` placements.
+Each placement retains its own logical translation, normalized multiplicative
+tint, and optional viewport-local clip. It does not shape or rasterize again.
+For the `.ttf`/`.otf` text path, use `TextRun2d::glyph_run()` for each placement
+and `TextAtlas2d::atlas()` for batch creation and drawing. This uses the normal
+font atlas; batching does not require a synthetic or bitmap-only font.
+Only adjacent equal-clip spans share a draw; input order is painter order,
+including half-alpha overlaps. A batch is one frame item. Split it at any
+boundary where other geometry must draw between labels.
+
+```rust,ignore
+let placements = [
+    GlyphRunPlacement2d::new(&first_run, ImageBatchPlacement::new(
+        LogicalScreenVector::new(10.25, 20.5), Color::WHITE,
+    )?),
+    GlyphRunPlacement2d::new(&second_run, ImageBatchPlacement::new(
+        LogicalScreenVector::new(120.0, 20.5), Color::rgb8(80, 200, 255),
+    )?).with_clip(panel_clip),
+];
+let mut labels = renderer.create_glyph_batch(
+    &atlas, &placements, GlyphBatchBudget::default(),
+)?;
+
+// Reuse labels on unchanged frames. After changing layout, tint, or text:
+let update = renderer.update_glyph_batch(&atlas, &mut labels, &placements)?;
+let mut frame = renderer.begin_frame(background, FrameBudget::default())?;
+frame.draw_glyph_batch(&atlas, &labels, ImageSampling::Linear, FramePassOptions::new(10))?;
+let report = frame.present()?;
+```
+
+Later mutation of an input run does not implicitly mutate the snapshot. Explicit
+updates preserve the previous valid batch on synchronous validation/allocation
+failure, reuse adequate capacity, and perform no instance upload for unchanged
+sprite data. Clip-only changes update spans rather than glyph pixels. Budget
+limits charge total glyphs, placements, and retained CPU capacity; inspect
+`recovery_memory_bytes()` and `gpu_allocation_bytes()` instead of summing the
+same shared atlas repeatedly. Creation and update work happens outside the
+frame report. Record update uploads through `GlyphBatchUploadReport::instances()`;
+measure initial creation separately because it has no dedicated upload report.
+
+After device replacement, restore the original atlas, then call
+`restore_glyph_batch(&restored_atlas, &labels)`. Restoration uses the snapshot;
+the source runs need not still exist. An unrelated atlas with identical pixels
+is not a valid substitute for the original atlas's recovery identity.
+
 #### Loading TTF/OTF fonts (optional `text` feature)
 
 For application labels and counters, enable the optional font path. It uses
@@ -2151,7 +1338,7 @@ No system font is implicitly selected, and no font is included in the library
 binary. The demonstration font and its license live under `examples/assets/fonts`.
 
 ```toml
-sim-engine = { version = "0.6.0", features = ["text"] }
+sim-engine = { version = "0.6.1", features = ["text"] }
 ```
 
 The default `wgpu` feature alone still accepts host-shaped glyph atlases and
@@ -2310,6 +1497,132 @@ then requires 40 confirmed `Drawn` frames on **each** of the three pages.
 Early window closure is failure in bounded modes. GPU readback additionally
 checks Latin, Cyrillic, mathematical script/fraktur and Japanese glyph pixels
 at fractional DPI/baselines, with linear/nearest sampling, alpha tint and MSAA.
+
+#### CPU shaping without GPU dependencies
+
+Enable `fonts` with default features disabled for CPU font/metrics work. The
+existing `text` feature still enables both fonts and wgpu text integration.
+`FontFace::shape_line` remains available. A caller-owned session reduces repeated
+face parsing, plan construction and storage allocation for changing labels:
+
+```rust,no_run
+use sim_engine::{FontBudget, FontFace, LogicalPixels, PhysicalPerLogical,
+    TextLayoutBudget, TextShapingSession, TextStyle};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let font = FontFace::from_bytes(std::fs::read("assets/Label.ttf")?, FontBudget::default())?;
+let style = TextStyle::new(LogicalPixels::new(24.0)?, PhysicalPerLogical::new(1.25)?)?;
+let budget = TextLayoutBudget::default();
+let mut shaping = TextShapingSession::new(&font, style, budget)?;
+let mut line = shaping.shape_line("Count: 100")?;
+shaping.update_line(&mut line, "Count: 101")?;
+# Ok(())
+# }
+```
+
+Each session fixes font/style/work limits, retains at most one shaping plan
+matched to resolved script/direction/language, and has no global string cache.
+Script changes may rebuild that plan and allocate. Engine scratch counters
+exclude dependency-owned face/plan/buffer allocations whose capacities are not
+exposed; this is not a hostile-font memory sandbox. `clear_scratch` releases the
+session's scratch/plan without invalidating previously returned lines.
+
+With `text`, pass the immutable CPU line to
+`TextAtlas2d::prepare_from_shaped(renderer, &line, budget)`, then update with
+`update_from_shaped(renderer, &mut run, &line, budget)`. These methods do not
+invoke shaping again. They require the exact originating font identity and
+style, including DPI and requested direction; font clones share identity,
+independently loaded identical font bytes do not. Changed-run failures preserve
+the old drawable, with the existing bounded atlas-cache-warming exception.
+Compatible unchanged GPU updates report zero work and do not consume the work
+budget; provenance checks still run first.
+
+#### Exact shaped-cluster editor geometry (0.5)
+
+`ShapedGlyph::logical_x/y` are drawing origins including the font's positioning
+offsets. They are not insertion positions. `pen_start()` and `pen_end()` expose
+the pre-offset pen in baseline-relative logical pixels, including shaped
+advances/kerning. `ShapedLine::clusters()` borrows the same shaped result without
+reshaping, rasterization, GPU work or additional allocation.
+
+Each `ShapedCluster` provides its half-open logical UTF-8 `byte_range`, output
+`glyph_range`, zero-based `visual_index`, pen endpoints, signed advance and
+logical `start_caret`/`end_caret`. Its `line()` preserves source text, exact font
+identity and `TextStyle`; `ShapedLine::resolved_direction()` is always Ltr or Rtl,
+while the style keeps the original requested direction, including Auto.
+For RTL, source start maps to pen end and source end to pen start. Iteration is
+in visual shaper output order, not increasing UTF-8 order. Offsets always refer
+to the full original string. Whitespace retains its advance even without ink.
+
+The explicit `LigatureCaretPolicy::ClusterBoundaries` treats complete shaped
+clusters as indivisible. `caret_at(byte_offset)` accepts only cluster boundaries;
+an interior character boundary returns `ShapedGeometryError::InsideCluster`
+with the enclosing range. Bytes inside a code point or beyond text length return
+`InvalidByteOffset`. Engine does not silently snap, subdivide a ligature evenly,
+or claim GDEF caret positions. The host chooses a returned cluster endpoint or
+keeps its separate approximate policy when editing inside a ligature is needed.
+Monotone-graphemes shaping clusters preserve the existing shaper default; they
+are not a complete Unicode grapheme-editing API.
+
+`selection(start..end)` validates both endpoints and returns whole-cluster spans
+in visual order, retaining logical ranges. Reversed logical ranges are errors;
+a valid empty range yields no spans. Empty text has no clusters and one caret at
+UTF-8 offset zero / pen `(0, 0)`. Nonempty input removed entirely by shaping
+(for example default ignorables in a sparse font without a space glyph) is kept
+as one zero-width source cluster with glyph range `0..0`. Both endpoint carets
+are at the origin; interior offsets still follow the cluster-boundary policy.
+For a horizontal highlight, use the min/max of
+the two caret x coordinates and host-selected ascent/descent/line-height metrics.
+This describes advances, not ink extents. The host still owns selection anchors,
+scrolling, hit-testing policy, paragraph bidi segmentation and native IME.
+
+Views borrow the originating immutable line and must be released before updating
+it. No additional geometry cache can become stale. Queries and complete traversal
+are O(glyph count), allocation-free; bulk editors should traverse once rather
+than call `caret_at` for every byte. Position endpoints are validated finite f32
+logical pixels. Cluster `advance()` subtracts endpoints in f64, avoiding overflow
+and further f32 subtraction rounding; accuracy is the shaped layout's numeric
+precision, not a promise of subpixel ink or interior-ligature geometry.
+
+The same immutable line can feed text rendering and editor overlays:
+
+```rust,no_run
+# #[cfg(feature = "fonts")]
+# fn editor_geometry(line: &sim_engine::ShapedLine, cursor_byte: usize,
+#     selection: std::ops::Range<usize>) -> Result<(), sim_engine::ShapedGeometryError> {
+let caret = line.caret_at(cursor_byte)?;
+let caret_position = caret.position();
+for cluster in line.selection(selection)? {
+    let start = cluster.start_caret().position();
+    let end = cluster.end_caret().position();
+    let left = start.logical_x().min(end.logical_x());
+    let right = start.logical_x().max(end.logical_x());
+    // Add the host's baseline/scroll transform and choose vertical font metrics.
+    println!("{:?}: {left}..{right}", cluster.byte_range());
+}
+# let _ = caret_position;
+# Ok(())
+# }
+# fn main() {}
+```
+
+For the bundled DejaVu Sans font, `office` contains an `ffi` cluster spanning
+UTF-8 bytes `1..4`: carets at 1 and 4 are available; 2 and 3 return `InsideCluster`.
+The byte at 1 in `q` followed by combining acute is also inside one cluster.
+This policy does not promise a caret at every Rust `char` boundary.
+
+Pen metadata increases `ShapedGlyph` storage. Existing glyph-count budgets still
+bound it and line/session `allocation_bytes()` counts the actual metadata
+capacity. Reusable session updates swap this geometry and resolved direction
+transactionally with the text; failures retain all prior geometry/provenance.
+No new dependency, feature, MSRV or raster behavior is introduced.
+
+Measure the named CPU workloads independently of a window/GPU:
+
+```bash
+cargo run --release --no-default-features --features fonts \
+  --example text_shaping_benchmark -- --iterations 1000
+```
 
 #### Host-shaped glyph runs
 
@@ -2952,7 +2265,554 @@ optional color and normal/depth streams add their own budgeted storage. This
 does not change the 12-byte retained position stream. Source UV/color/normal
 buffers are optional and counted separately.
 
+#### Surface policy, preflight budgets and source diagnostics
+
+The default `StrictPortable` surface policy is unchanged. An application whose
+free camera routinely produces grazing/edge-on surfaces can explicitly select
+native rasterization:
+
+```rust
+use sim_engine::{Mesh3dRenderBudget, SurfaceRasterization3d};
+
+let budget = Mesh3dRenderBudget::new(0, 0, 0)
+    .with_surface_policy(SurfaceRasterization3d::Native)
+    .with_max_surface_triangles(200_000);
+```
+
+Pass this budget to `validate_scene3d_for_target` or
+`render_scene3d_to_target_with_budget`. Native keeps original indexed triangles
+and lets hardware clip them. It does not divide surface endpoints on the CPU,
+drop uncertain source triangles, or weaken overflow validation. Raster coverage
+at numerical boundaries is adapter-dependent. Display-edge clipping/extrusion
+remains independently validated and may still reject an object.
+
+`submitted_triangle_count` is the exact retained-plus-generated submission
+count, **not** the number of visible triangles. Outside retained indices count
+if submitted. `generated_object_count` describes objects replaced by canonical
+CPU clipping geometry. Native generates none and returns `None` from the CPU
+clipped/discarded-source count accessors; strict mode returns `Some(count)`.
+Budget failure occurs before generated staging reservation, uploads or target
+mutation, although bounded per-object preflight metadata may be allocated.
+
+For an error, `object_id`, `source_triangle_index`, `source_vertex_index` and
+`surface_reason` expose applicable source context without another clipping pass.
+Triangle indices refer to original index triples, not generated fans. A bad
+shared vertex is attributed to its first referencing source triangle; vertices
+with no surface reference retain vertex context. Camera/resource/aggregate
+capacity errors remain scene-level, and edge errors remain object-attributed.
+See the changelog for exhaustive-match and `Option` migrations from 0.3.0.
+
+#### Application-supplied vertex colors
+
+`Mesh3dAttributes` accepts optional per-vertex linear RGBA colors and UVs without
+GPU dependencies. Attribute values are owned by the immutable source mesh;
+building it does not change any earlier CPU or retained GPU snapshot.
+
+```rust
+use sim_engine::{Color, Mesh3d, Mesh3dAttributes, Vec3};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let attributes = Mesh3dAttributes::new().with_vertex_colors(vec![
+    Color::rgb(1.0, 0.0, 0.0),
+    Color::rgb(0.0, 1.0, 0.0),
+    Color::rgb(0.0, 0.0, 1.0),
+])?;
+let mesh = Mesh3d::with_attributes(
+    vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+    vec![0, 1, 2],
+    Vec::new(),
+    attributes,
+)?;
+# let _ = mesh;
+# Ok(())
+# }
+```
+
+All channels must be finite and normalized to `0..=1`; unsupported HDR or NaN
+values return an error with the source vertex index instead of being clamped.
+When supplied, the color array must have exactly one entry per vertex, including
+vertices unused by the index list. Missing colors multiply by white and preserve
+the colorless rendering path. Explicitly supplied empty colors are not a valid
+attribute array for a nonempty mesh. Use `with_texture_coordinates` on the same
+descriptor to supply UVs as well.
+
+Colors interpolate perspective-correctly. RGB multiplies the surface color,
+optional sampled texture and texture-material tint in linear space. Strict CPU
+clipping carries colors with the same intersection parameter as positions/UVs;
+Native leaves this interpolation to the GPU. Mathematical-edge colors remain
+independent. Opaque deliberately ignores combined alpha and writes alpha one;
+Mask and Blend use the combined alpha as described below. Legacy texture
+creation still requires opaque texels; alpha-bearing textures use the explicit
+new creation path.
+
+Meshes without colors allocate no color buffer. Colored sources, uploads,
+generated clipping streams and dynamic-update scratch count the additional
+storage in their existing budgets. Restoration preserves the exact colors and
+reserved capacity; color attribute layout changes follow the same whole-bundle
+replacement contract as UV changes.
+
+#### Alpha materials and surface sidedness
+
+`SurfaceStyle3d` now separates coverage from tint. Input colors are normalized
+straight-linear RGBA; texture bytes are sRGB RGBA8 with linear alpha. The shader
+multiplies surface color, vertex color, sampled texture and texture-material tint.
+Missing vertex colors or textures multiply by white.
+
+| Mode | Coverage | Depth |
+| --- | --- | --- |
+| `opaque(color)` | Ignores combined alpha; output alpha is one | Test and write |
+| `mask(color, cutoff)` | Discards combined alpha below cutoff; equality survives | Test and write for surviving fragments |
+| `blend(color)` | Uses combined alpha | Test, no write |
+
+```rust
+use sim_engine::{Color, SurfaceSidedness3d, SurfaceStyle3d};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let solid = SurfaceStyle3d::opaque(Color::rgb(0.4, 0.6, 0.8))?;
+let cutout = SurfaceStyle3d::mask(Color::WHITE, 0.5)?;
+let ghost = SurfaceStyle3d::blend(Color::rgba(0.2, 0.8, 1.0, 0.35))?
+    .with_sidedness(SurfaceSidedness3d::FrontOnly);
+# let _ = (solid, cutout, ghost);
+# Ok(())
+# }
+```
+
+Two-sided rendering remains the default. `FrontOnly` retains projected
+counter-clockwise faces and culls back faces; it does not infer globally outward
+normals or fix reversed source topology. Transform scales remain positive.
+Sidedness does not remove explicit display edges.
+
+Mask cutoff must be zero or a normal finite value in `0..=1`; positive subnormal
+cutoffs are rejected rather than relying on backend flush-to-zero behavior.
+The comparison uses the filtered/interpolated alpha, not source texel coverage;
+Mask does not imply alpha-to-coverage or coverage-preserving mip filtering.
+
+For alpha-bearing image data use
+`renderer.create_texture3d_rgba8_with_alpha(width, height, pixels, budget)` and
+`TextureMaterial3d::with_alpha(&texture, sampling, tint)`. The legacy
+`create_texture3d_rgba8` and `TextureMaterial3d::new` retain their opaque-input
+validation. Transparent texels only create holes under Mask or transparency
+under Blend; an Opaque surface ignores their alpha. Legacy creation keeps one
+clamp-addressed mip level. Options add explicit mip generation, tile isolation
+and addressing options described below.
+
+Opaque and masked surfaces render first. Blend objects follow back-to-front,
+using the camera-forward distance of each transformed model-bounds center and
+insertion order for equal keys. This works for either camera projection and
+does not mutate `Scene3d::instances()` or object IDs. It is object-level sorting:
+intersecting/cyclic transparent surfaces and triangle order within one mesh can
+still produce incorrect overlap. It is not order-independent transparency,
+physical glass, refraction or a general translucent-section solution.
+
+Mathematical edges render last. Blend surfaces do not write the depth that
+classifies those edges; Mask holes likewise do not occlude them. Surviving
+masked fragments and opaque surfaces retain normal depth occlusion.
+
+`Scene3d::with_alpha_background(color)` opts into a normalized straight-alpha
+clear color; `with_alpha_background_and_budget` also accepts explicit scene
+limits. The old `new`/`with_budget` constructors still require opaque clears.
+Renderer targets store premultiplied color, including the clear, for use with
+existing target/frame composition. Do not premultiply the input colors yourself.
+Device and scene restoration preserve alpha texture data and material styles.
+
+Blend sorting uses bounded fallible staging before uploads or target clearing.
+Set `Mesh3dRenderBudget::with_max_sorting_bytes` to bound it; the preflight
+report's `sorting_capacity_bytes()` describes the active allocation, not retained
+mesh memory. Reused capacity can exceed fresh validation capacity while fitting
+the same budget. Scenes without Blend report zero active sorting; idle storage
+remains reusable and is counted in retained frame CPU memory.
+
+Manual inspection from a matching 0.4 checkout:
+
+```bash
+cargo run --release --example materials_3d
+cargo run --release --example materials_3d -- --acceptance
+```
+
+Use A or 1/2/3 to rotate material assignments across the three panels, C for
+sidedness, arrows to orbit, P for camera projection, Space to pause, R to reset,
+F5 for device recovery and Esc to exit. The window title labels the current
+panels. The acceptance mode requires 120 confirmed presents and exercises
+material, sidedness, projection and recovery transitions; it is not an FPS gate
+or a substitute for the automated pixel tests.
+
+#### Normals, lighting and distance fog
+
+Lighting is opt-in and does not change the default scientific/stylized color
+path. Supply one nonzero model-space normal per source vertex through
+`Mesh3dAttributes::with_normals`; Engine robustly normalizes these directions
+but does not generate face normals or smoothing groups. Duplicate vertices
+along hard normal seams. Supplied arrays include unused vertices and must
+match the vertex count exactly; omission is different from an empty array.
+
+```rust
+use sim_engine::{AmbientLight3d, Color, DirectionalLight3d, Fog3d, Lighting3d,
+    Mesh3d, Mesh3dAttributes, SurfaceLighting3d, SurfaceStyle3d, Vec3};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let attributes = Mesh3dAttributes::new().with_normals(vec![Vec3::Z; 3])?;
+let source = Mesh3d::with_attributes(
+    vec![Vec3::ZERO, Vec3::X, Vec3::Y], vec![0, 1, 2], vec![], attributes,
+)?;
+let style = SurfaceStyle3d::opaque(Color::rgb(0.5, 0.7, 0.9))?
+    .with_lighting(SurfaceLighting3d::Lambert)
+    .with_fog(true);
+let ambient = AmbientLight3d::new(Color::WHITE, 0.2)?;
+// World-space direction from the surface toward the light, not a position.
+let sunlight = DirectionalLight3d::new(Vec3::new(1.0, 2.0, 3.0)?, Color::WHITE, 0.7)?;
+let lighting = Lighting3d::new(ambient).with_directional(Some(sunlight));
+// Start is world distance; density has inverse-world-distance units.
+let fog = Fog3d::new(Color::rgb(0.15, 0.2, 0.3), 20.0, 0.025)?;
+# let _ = (source, style, lighting, fog);
+# Ok(())
+# }
+```
+
+Apply these values with `scene.set_lighting(lighting)` and
+`scene.set_fog(Some(fog))`. The default environment is white ambient at intensity
+one, no directional light and no fog; materials default to `Unlit` and
+`with_fog(false)`. `Lighting3d::with_directional(None)` removes the directional
+term; `scene.set_fog(None)` disables scene fog. These are ready visual settings,
+not Engine-owned light entities or simulation state.
+
+Light colors are normalized opaque linear RGB and intensities are finite in
+`0..=1`. The Lambert term uses the nonnegative dot product of the world normal
+and direction toward the light, plus ambient illumination. RGB is intentionally
+saturated to the normalized LDR range. Lighting multiplies the base
+surface/vertex/texture/material RGB; it never changes their combined alpha.
+Opaque, Mask and Blend keep the coverage/depth behavior described above.
+There is no PBR, specular reflection, refraction, shadowing or point-light array.
+
+Normals use inverse-transpose direction transport under nonuniform scale.
+The same unnormalized transformed attributes interpolate through Native and
+StrictPortable surfaces, then normalize in the fragment; an exactly cancelled
+interpolated normal receives ambient illumination only. Two-sided back faces
+flip the shading normal. `FrontOnly` still uses source winding for culling,
+not the supplied normals. Unusable transformed source normals fail before
+render submission when Lambert is active; `Unlit` does not evaluate them.
+
+Fog is applied after lighting to RGB using:
+
+```text
+amount = 1 - exp(-density * max(camera_forward_world_distance - start, 0))
+rgb = illuminated_rgb * (1 - amount) + fog_rgb * amount
+```
+
+This is distance along the camera's forward direction, not radial distance,
+clip W or normalized depth; orthographic cameras follow the same rule. Start
+and density must be zero or positive normal finite values. At/before the start,
+or at zero density, the original color is preserved. Very dense fog saturates
+without overflowing the shader product. `Unlit` materials can still opt into
+fog, or keep exact colors by opting out. Mathematical edges and the scene clear
+color are not lit or fogged. Fog does not cull geometry, reduce uploads or hide
+it from resource/submission budgets.
+
+Normal arrays and active environments survive scene restoration. Normal buffers
+participate in source/upload/generated-geometry budgets and dynamic whole-bundle
+copy-on-write. Updating a Lambert object must retain usable normals; change its
+style to Unlit before removing that attribute. No normal buffer is allocated
+for a legacy normal-less mesh.
+
+```bash
+cargo run --release --example lighting_3d
+cargo run --release --example lighting_3d -- --acceptance
+```
+
+The gallery compares Unlit/Lambert objects and fog-participating/control rows.
+L toggles sunlight, F fog, N nonuniform scale, M alpha mode, C sidedness and P
+projection. Use arrows to orbit, Space to pause, R to reset, F5 to recover and
+Esc to exit. The bounded acceptance run counts confirmed presents across these
+states and recovery; analytic GPU pixel tests separately verify the formulas.
+
+#### Dynamic mesh revisions and capacity reuse
+
+Use `renderer.update_scene3d_mesh(&mut scene, object_id, new_source, budget)`
+to change one object's geometry. `new_source` is an already validated, nonempty
+`Mesh3d`; its construction stays in the host. Hide or remove an empty chunk.
+Object ID, transform, visibility, style and texture material are preserved.
+A textured material still requires source UVs; Lambert requires source normals.
+
+`DynamicMesh3dBudget::new(Mesh3dUploadBudget::default())` accepts explicit
+`with_minimum_capacity(vertices, indices, display_edges)` reserves. Indices
+are capacity counts, not triangles; unused capacity need not form whole triples.
+Final source/GPU/scratch limits and `with_peak_limits(recovery, gpu, staging)`
+bound nominal old/new overlap before writes. Peak limits cover this operation's
+two revisions, not unrelated host snapshots or opaque driver allocations.
+
+If the scene object uniquely owns every GPU buffer and the capacity/layout fits,
+the buffers are reused. If another scene object or an exported mesh/instance
+clone shares them, the update creates a separate complete bundle. After that
+detachment, later unique updates reuse capacity. Creating a snapshot with
+`scene.instance(id)?.mesh().clone()` deliberately restores copy-on-write behavior
+for the next update. CPU source snapshots do not by themselves prevent GPU reuse.
+
+Growth or adding/removing UV/color/normal layout also replaces the complete bundle, keeping
+unique allocation accounting correct. Synchronous validation/allocation errors
+preserve the prior drawable; GPU device loss follows the existing asynchronous
+recovery contract. Both `restore_mesh3d` and `restore_scene3d` preserve reserved
+buffer capacities, not just the current live topology.
+
+Every accepted update uploads all live positions, indices, UVs, colors, normals
+and display edges, even when the supplied source is unchanged. Partial mesh
+edits and an unchanged-source no-op are not promised by this path. The returned report
+separates uploaded/live bytes, reserved bytes, buffer allocations, alias
+detachment and scratch reuse. `mesh3d_update_scratch_bytes` and
+`clear_mesh3d_update_scratch` expose renderer-owned conversion storage, separate
+from `Scene3dStatistics` and `FrameCacheBudget`. Clear it before applying a
+smaller retained-scratch ceiling than an earlier update required.
+
+Compare identical prevalidated inputs through both update routes:
+
+```bash
+cargo run --release --example mesh3d_scene_benchmark -- \
+  --case immutable --objects 64 --side 32 --frames 120 --trials 3
+cargo run --release --example mesh3d_scene_benchmark -- \
+  --case dynamic --objects 64 --side 32 --frames 120 --trials 3
+```
+
+This changes one object per frame; the remaining objects share a static mesh.
+Initial detachment and scratch growth are reported during warmup, separately
+from steady-state allocation counts. Other cases include `repeated`, `outside`,
+and `host_hidden`, for example `--objects 1024 --side 1`. By default `outside`
+still submits the geometry; `host_hidden` explicitly hides the same distant
+objects. Version 0.4.1 adds an explicit `--culling on` Native comparison;
+it never infers host visibility from distance alone.
+
+All measured frames must be `Drawn`, source revision order is deterministic,
+and output changes abort measurement. The target stays 1280x720; actual surface
+size/DPI and adapter/presentation metadata are logged. CPU work excludes
+surface acquire; completed-batch wall FPS includes the final GPU completion
+drain. Neither is GPU execution time; the fixture requests separate bounded
+timestamp queries and matches them to measured report IDs where supported. Mesh
+upload/allocation counters exclude camera/composition resources; thread-local
+allocation counts include backend calls on that thread, not worker threads.
+Host source snapshot bytes overlap scene CPU bytes and must not be added to
+them. These diagnostics guide the 0.4.1 optimizations and future workload-specific
+work; they do not replace the release matrix.
+
+#### Texture lifecycle and repeating tiles
+
+The default texture constructors preserve the old single-level contract.
+For reduced shimmering at distance, request a complete chain explicitly:
+
+```rust,ignore
+let options = Texture3dOptions::new()
+    .with_mipmaps(TextureMipmaps3d::Generate)
+    .with_alpha_preservation(true);
+let texture = renderer.create_texture3d_rgba8_with_options(
+    width, height, rgba8_pixels, ImageBudget::default(), options,
+)?;
+let material = TextureMaterial3d::with_alpha(
+    &texture, ImageSampling::Linear, Color::WHITE,
+)?
+.with_uv_transform(TextureUvTransform3d::new(
+    Vec2::new(8.0, 4.0), Vec2::new(-0.25, 0.125),
+)?)
+.with_address_mode(TextureAddressMode3d::Repeat);
+let textured_mesh = renderer.with_mesh3d_material(&mesh, &material)?;
+```
+
+UV transform order is `uv * scale + offset`. Zero scale selects a constant
+coordinate; negative scale mirrors the image, and negative coordinates repeat
+normally. The validated endpoint domain is bounded to +/-65536. Wrapping happens
+in the sampler, not through a discontinuous shader `fract`, so derivatives used
+for implicit LOD remain continuous. Linear sampling interpolates texels and mip
+levels; nearest sampling selects nearest texels/levels. No anisotropy is implied.
+
+Mip generation filters linear-light RGB with premultiplied-alpha weights, then
+stores straight sRGB RGBA8 again. NPOT levels include the entire preceding image;
+one-pixel axes remain one pixel. Fully transparent output has zero RGB. This
+avoids hidden RGB contaminating generated levels; it does not promise
+alpha-aware *base-level bilinear filtering*. Mask coverage is not preserved:
+thin cutouts can disappear under minification. These are explicit quality
+limitations, not a physically based material model.
+
+For an atlas, crop first, then generate the isolated tile's chain:
+
+```rust,ignore
+let tile = renderer.crop_texture3d_tile(
+    &atlas_texture, ImageTexelRect::new(tile_x, tile_y, tile_width, tile_height)?,
+    ImageBudget::default(), options,
+)?;
+// Use full 0..1 tile UVs and the same Repeat material settings above.
+```
+
+The cropped texture owns its pixels and does not follow later atlas edits.
+Each tile has independent mip storage/bindings, a deliberate memory/draw tradeoff.
+Generating a chain for a whole packed atlas is allowed as an ordinary image,
+but is **not** tile isolation. `region_coordinates` rejects a mipmapped image;
+an inset cannot repair neighbouring colours already mixed into lower levels.
+
+`mip_level_count`, `mip_level_size` and `mip_level_pixels` expose committed CPU
+levels. CPU recovery and nominal GPU byte counters include the entire chain,
+not just mip zero. Image limits and GPU dimensions are checked before chain
+creation. Restoring a texture/scene uploads the retained levels exactly.
+
+#### Partial 3D texture updates
+
+`ImageTexelRect` uses physical source texels, not logical pixels or world units.
+The supplied byte slice starts at the patch origin; its exact length is
+`(height - 1) * bytes_per_row + width * 4`. Padding is allowed between rows.
+
+```rust,ignore
+let report = renderer.update_scene3d_texture_region(
+    &mut scene, object_id, ImageTexelRect::new(12, 8, 4, 4)?,
+    &patch_rgba8, 4 * 4, Texture3dUpdateBudget::default(),
+)?;
+println!("upload {} bytes, GPU copy {} bytes",
+    report.uploaded_bytes(), report.gpu_copy_bytes());
+```
+
+Use `update_texture3d_region(&mut texture, ...)` for a standalone handle; existing
+materials retain their previous immutable snapshot until explicitly rebound.
+The scene-owned variant updates one stable object ID and preserves all other
+objects/aliases. An unshared texture reuses its GPU allocation. A shared texture
+gets a new allocation, GPU copies of the old mip levels, then the patch uploads;
+it does not upload the unchanged base image from CPU memory. Material alpha
+policy, UV transform, addressing, sampling and tint survive rebinding/recovery.
+
+Every fallible validation and CPU preparation step precedes GPU writes. Failed
+rectangle/stride/alpha/budget checks leave CPU pixels, GPU pixels and scene
+accounting unchanged. Device loss remains an external GPU failure handled by
+the existing recovery contract, not a promise to roll back physical hardware.
+
+The no-mipmap path uploads only the patch. Version 0.4.0 regenerated/uploaded
+all lower levels. Version 0.4.1 instead follows the filter footprint
+through every mip and regenerates/uploads only affected rectangles, byte-for-byte
+equivalent to full filtering. This includes odd and one-texel-wide dimensions.
+`Texture3dUpdateBudget` separately limits upload, staging, peak recovery, peak GPU
+and GPU-copy bytes. Reports separate base/mip uploads, calls, GPU copies,
+submissions, allocations, regenerated texels and CPU preparation/encoding costs.
+In 0.4.1/0.4.2, CPU preparation cloned the complete recovery chain and scanned
+base alpha. In 0.5, a unique single-level texture reuses that recovery allocation:
+CPU copying is the packed input plus the patch written into retained pixels.
+Mipmapped and aliased edits keep complete transactional candidate preparation;
+an aliased update also copies all GPU levels. Alpha validation may still scan the
+base image when its previous contents were not fully opaque. Patch-sized copying
+does not imply patch-sized total CPU work.
+
+`Texture3dUpdateReport::cpu_copy_bytes` counts packed input, recovery patch and any
+complete candidate-chain clone. For a unique single-level 2x2 RGBA edit it is
+32 CPU bytes, with 16 uploaded bytes, independent of full image dimensions.
+It excludes filtering arithmetic, backend staging and caller rasterization.
+Queue uploads borrow candidate mip rows without separately packed mip rectangles.
+Staging bytes count packed base capacity plus nominal uploaded texels, not backend
+padding or driver RSS. Peak recovery counts the reused chain once; a separate
+candidate counts alongside the old chain.
+
+`Texture3d::content_id()` identifies storage lineage and accepted content revision
+without retaining a storage alias. Failed edits preserve it. Copy-on-write
+detachment uses a fresh lineage with the next revision; creation/restoration
+starts a fresh lineage at revision zero. Surface loss does not itself invalidate
+retained textures; logical-device replacement restores their complete CPU chain.
+
+Inspect the six-panel lifecycle gallery independently of benchmarks:
+
+```bash
+cargo run --release --example texture_lifecycle_3d
+cargo run --release --example texture_lifecycle_3d -- --acceptance
+```
+
+Top: identical mip-zero pixels with mipmaps disabled/enabled. Middle: an
+isolated atlas tile with positive/negative UV repetition. Bottom: a region-edited
+texture next to its unchanged immutable alias. `U` edits; `T` toggles repeat;
+`X` mirrors; `M` switches alpha mode; `L` lighting; `F` fog; `C` sidedness;
+`P` projection. Arrows orbit, wheel/`+`/`-` zoom, Space pauses, `R` resets the view,
+`F5` replaces/restores the logical device and Esc exits. The bounded acceptance
+mode exercises these states and requires confirmed Drawn frames; manual
+inspection remains separate from pixel-oracle qualification.
+The same recovery also restores four standalone meshes through
+the public API: transparent texels, alpha tint, signed/repeating UVs and an
+alpha-capable material whose current texture is opaque. It checks retained
+attributes/reserves, every CPU mip, alpha-image rebinding, background mutation
+and material removal without topology replacement. The mandatory GPU oracle
+separately reads the restored mip textures and rendered pixels on a new device.
+
+#### Glyph atlases on arbitrary 3D surfaces (0.5)
+
+Prepare a `TextRun2d` with `TextAtlas2d` (optional `text`) or supply a host-shaped
+`GlyphAtlas2d`/`GlyphRun2d`. `create_texture3d_from_glyph_atlas` creates a bounded,
+alpha-capable, single-mip snapshot with exact CPU recovery pixels. Later atlas
+edits do not mutate existing snapshots. Use `atlas.source_for(glyph.glyph())` and
+`texture.region_coordinates(region)` to obtain inset UV corners, then build an
+arbitrary `Mesh3d::textured` from each glyph's destination or a consumer-generated
+page surface. The helper owns no page, book, layout or simulation semantics.
+
+Use `TextureMaterial3d::with_alpha` with explicit `ImageSampling::Nearest` for
+pixel text or Linear for filtered glyph coverage. Surface Mask gives depth-writing
+cutouts; Blend retains fractional coverage with the usual no-depth-write and
+object-sorting limitations. Default interpolation is perspective-correct. Packed
+atlas mipmaps are deliberately absent; isolate tiles before requesting mipmaps.
+Keep transparent padding around atlas glyphs to avoid adjacent glyph filtering.
+The source atlas and snapshot have independent memory budgets and recovery.
+Scene restoration restores the committed snapshot without the original font/atlas.
+`cargo run --features text --example layered_3d` demonstrates host-owned curved glyph topology.
+
+#### In-place presentation changes and complete restoration
+
+Standalone `renderer.restore_mesh3d(&mesh)` preserves complete material policy.
+Restoration preserves complete mip pixels/options, sampling, tint, signed
+UV transformation, addressing, opaque/alpha-capable rebinding policy and every
+reserved geometry/attribute capacity. Existing source aliases do not change.
+Separate standalone restore calls recreate separate GPU resources; use
+`renderer.restore_scene3d(&mut scene)` when shared-resource deduplication and
+stable object IDs across device replacement are required. Surface styles still
+belong to scene objects, not standalone mesh handles.
+
+For an animated clear color, mutate the existing scene:
+
+```rust
+use sim_engine::{Color, Scene3d};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let mut scene = Scene3d::new(Color::BLACK)?;
+scene.set_background(Color::rgba(0.1, 0.2, 0.3, 0.5))?;
+# Ok(())
+# }
+```
+
+The setter explicitly accepts normalized straight-linear RGBA, even on a scene
+created by the legacy opaque constructor. Non-finite or out-of-range channels
+return `Scene3dError::InvalidBackground` without modifying the previous color.
+This performs no allocation or GPU upload and changes no IDs, object/material
+state, resource capacity, lighting or fog. Offscreen rendering premultiplies
+the clear color; do not premultiply the setter input. It changes the target
+clear, not an environment sky mesh or simulation state.
+
+Use `scene.set_texture_material(id, Some(&material))` to attach/replace a
+texture material, and `scene.set_texture_material(id, None)` to remove it.
+The object's topology, UVs, normals, vertex colors, edge buffers and reserved
+capacities are shared unchanged. No GPU allocation, copy or upload occurs;
+fallible CPU scene-accounting reservation can still be needed for new texture
+references. Existing mesh handles and other scene objects retain their previous
+materials. Transform, surface/edge style, visibility and stable ID do not change.
+`mesh.without_material()` returns an independent material-free handle with the
+same buffers if a standalone snapshot is preferred. It does not restore a stale
+resource onto a new device.
+
+Material rebinding validates the object ID first, then texture/mesh generation,
+UV availability, styles and final scene resource/storage limits. Errors leave
+the old visual state intact; texture-specific failures are nested in
+`Scene3dError::Texture`. The `Scene3dMeshUpdateReport` includes unique scene-wide
+old-plus-incoming CPU/GPU peaks, just like `set_mesh`; these are reports, not new
+peak limits or a promise that previously submitted resources retire immediately.
+Already uploaded incoming textures and external aliases remain host-owned.
+Detaching the last scene reference removes its texture bytes from final scene
+statistics, not necessarily from the process or GPU driver.
+
 ### 15. Recovery
+
+Device replacement and resource restoration are separate operations. Retain the
+CPU-backed handles needed for restoration and restore dependencies first (for
+example an atlas before its runs). A failure is not permission to use a stale
+handle with the new renderer generation.
+
+`recover_device_and_surface()` is async for adapter/device requests, but first
+performs a synchronous GPU wait without a timeout and discards that poll result.
+It can block the calling thread until completion or a detected error; the API
+does not guarantee a recovery deadline or responsiveness during a stalled GPU
+wait. The bounded device quarantine limits retained device count, not wait time.
+
 
 `recover_device_and_surface().await` replaces the device, queue, pipelines,
 transient buffers, and renderer identity while reusing the surface. External
@@ -2978,15 +2838,26 @@ resources from the previous identity are rejected until restored.
 
 For a retained 3D scene, restore the scene and target after device recovery:
 
-```rust,ignore
-renderer.recover_device_and_surface().await?;
-let scene_report = renderer.restore_scene3d(&mut scene)?;
-target = renderer.restore_render_target3d(&target)?;
+```rust,no_run
+use sim_engine::{Object3dId, RenderTarget3d, Scene3d, WgpuRenderer};
 
-// Previously stored Object3dId values remain valid in `scene`.
-scene.set_visible(selected_object, true)?;
+async fn restore_view(
+    renderer: &mut WgpuRenderer,
+    scene: &mut Scene3d,
+    target: &mut RenderTarget3d,
+    selected_object: Object3dId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    renderer.recover_device_and_surface().await?;
+    let _scene_report = renderer.restore_scene3d(scene)?;
+    *target = renderer.restore_render_target3d(target)?;
+    // IDs remain valid. The restored target is empty and must be redrawn.
+    scene.set_visible(selected_object, true)?;
+    Ok(())
+}
 ```
 
+The helper is not an atomic transaction across device, scene and target: if a
+later step fails, keep the current handles and finish restoration before drawing.
 `restore_scene3d` is atomic at the scene boundary. It recreates every distinct
 stale mesh once and commits replacements only after all uploads succeed, while
 preserving object IDs, order, transforms, styles, visibility, next-ID state,
@@ -3189,10 +3060,208 @@ It logs `ScaleFactorChanged` and `Resized` order, applies the compositor's
 physical size and scale at their event boundaries, and does not count an
 unpaired redraw or the initial window-creation events as transition evidence.
 
+<a id="041-performance-guide"></a>
+
+#### Retained rendering optimizations
+
+Retained paths reduce CPU validation, staging and upload work while preserving
+validation and resource-lifetime contracts. The optional offscreen surface optimization stays disabled until
+the host explicitly enables it; measure its cost on representative scenes.
+
+- Texture region edits regenerate and upload only affected lower-mip rectangles.
+  Their bytes match complete regeneration, including odd dimensions and alpha.
+  Reports and upload/staging budgets charge these rectangles. Unique single-level updates
+  patch retained CPU pixels after admission without cloning the complete image;
+  mipmapped or aliased updates still clone the recovery chain. Alpha-bearing
+  history may still require a full base-alpha scan; shared textures
+  still copy their entire GPU chain. This is not an O(patch-area) whole-update
+  promise. Full-image patches retain full-chain filtering and upload work.
+- `Native` surface validation first attempts a sufficient whole-mesh numerical
+  proof. Immutable source metadata includes nonzero component magnitudes, not
+  just an AABB: tiny interior or unused coordinates must not escape validation.
+  Model and camera arithmetic are bounded separately. Cancellation or uncertain
+  arithmetic falls back to the original source-ordered vertex checks, including
+  the same object/triangle/vertex error attribution. This is not culling.
+- Adjacent retained Opaque/Mask surfaces can share one instanced draw when their
+  actual geometry streams, texture/filter/address bindings and pipelines match.
+  Transforms, tint, UV transforms, cutoff and fog remain per instance. No object
+  is reordered. Blend, generated CPU-clipped geometry and incompatible bindings
+  break batches. `draw_call_count()` reports the commands actually encoded;
+  object and triangle counts retain their previous meaning.
+- Frames without drawable mathematical edges skip padded per-object edge
+  staging/uploads and do not grow its GPU buffer. Previously allocated capacity
+  remains available for future edge frames and remains included in memory
+  counters. Mixed scenes retain the existing visible-object offsets.
+- Active fog attempts the same conservative model-transform proof followed by
+  the camera-forward depth row. Only a successful proof skips per-vertex fog
+  validation. Otherwise the original normal-then-fog checks run in source order,
+  preserving the first failing vertex and reason.
+- Repeated source normals can reuse a successful directional-lighting proof
+  within one object validation call, using bounded stack storage. There is no
+  cross-frame or cross-transform cache to invalidate. Distinct normals still
+  undergo the original numerical proof. CPU-clipped vertex attributes are
+  calculated exactly as before; neither lighting nor fog is approximated.
+- `StrictPortable` classification can reuse successful clip ranges and auxiliary
+  attributes for repeated source indices within a single immutable validation
+  call. Bounded stack storage replaces repeated calculations, not validation:
+  original triangle attribution, source order and generated attributes remain
+  unchanged. Cache collisions always recompute using the complete source index.
+- Triangles proven wholly inside the frustum can bypass polygon clipping after
+  satisfying the same positive-W, plane, unique-vertex and projected-orientation
+  checks. Inconclusive cases enter the original clipper. Exact orthographic
+  division by one still retains the complete outward WGSL uncertainty envelope.
+- Frame preparation retains object, clipping, color, lighting, edge and sorting
+  arrays. It repeats all validation and clears active derived records on every
+  failure. Generated limits apply to active geometry/upload counts, not idle
+  high-water capacity. Active sorting capacity must still fit the current
+  sorting budget; an oversized previous allocation is replaced transactionally.
+  A fresh non-mutating preflight may therefore report less sorting capacity than
+  a draw reusing a larger compliant allocation; semantic counts are unchanged.
+- Camera/instance/edge uniform uploads compare exact POD bytes with the immediate
+  previous GPU contents, not scene IDs or revision numbers. A changed buffer gets
+  one aligned first-to-last changed span. New buffers or missing staging history
+  force full active-prefix initialization. Zero upload bytes do not skip validation,
+  target clearing, drawing, submission or GPU timing. Generated clip streams are
+  still uploaded on each draw.
+- `retained_frame_cpu_bytes()` includes all retained frame-array capacities,
+  including idle clipping/sorting storage. `staging_capacity_bytes()` equals it
+  at encoding time. `peak_frame_cpu_bytes()` is a conservative capacity-overlap
+  bound: reused arrays count once; replaced arrays count old plus new storage.
+  It excludes fixed proof stacks and allocator/driver internals, and is not RSS.
+- `Scene3d::statistics()` and `visible_object_count()` use exact incremental
+  counters rather than scanning objects/resources. Shared allocations count once;
+  hiding an object changes visibility but does not release its resources.
+  Insert/remove/rebind and dynamic updates publish counters only when committed;
+  recovery reconstructs them. Sorted resource lookup and stable object order are
+  unchanged, so insertion/removal can still move table or object records.
+- `Mesh3dRenderBudget::with_offscreen_surface_culling(true)` is an optional,
+  default-disabled Native surface optimization. After every original validation
+  and budget check succeeds, conservative model/camera intervals may prove that
+  a complete surface lies outside one common frustum plane. Uncertain objects,
+  StrictPortable and any wireframe style keep their original submission. It does
+  not mutate host visibility, bypass invalid geometry, or perform occlusion tests.
+  `preflight().culled_object_count()` and `culled_triangle_count()` describe
+  omissions separately from generated/clipped geometry. Actual object/triangle
+  submission counts decrease; all admission budgets still charge the unculled
+  scene. Instance storage, sorting and uploads are not compacted. Omitting
+  individual shared instances can split one batch into more draws: enable it
+  only after measuring the application's geometry and camera distribution.
+
+For an off/on comparison using the same executable and static source membership:
+
+```bash
+cargo run --release --example mesh3d_scene_benchmark -- \
+  --case outside --policy native --objects 64 --side 128 --culling off
+cargo run --release --example mesh3d_scene_benchmark -- \
+  --case outside --policy native --objects 64 --side 128 --culling on
+```
+
+Also compare `repeated` (inside), `outside_all`, `outside_distinct`, and
+`outside_alternating`; use small `--side 1` objects to expose batch-fragmentation
+costs. Hardware, power state and desktop scheduling must be comparable. These
+are diagnostics, not a universal frame-rate guarantee.
+
+StrictPortable topology, mathematical edges, normal/fog safety contracts, device
+provenance, resource budgets and failure transactionality are unchanged. Dense
+Native chunks and repeated meshes benefit most; uncertain fog arithmetic,
+unique normals and strict clipping can still dominate other workloads. No shader
+precision, MSAA quality, mip level or potentially visible geometry is reduced.
+
+Use `mesh3d_scene_benchmark` to compare unchanged workloads on the same physical
+adapter. Report preflight, staging/upload, encode/submit, GPU pass timings and
+surface acquisition separately. FPS also includes desktop scheduling and is not
+a standalone measure of CPU savings. Preserve all trials and check actual
+submitted counts, uploads and complete timestamp coverage before interpreting
+speedups. See the [0.4.1 changelog](CHANGELOG.md#041---2026-09-17).
+
+Measure genuinely active lighting and fog separately from unlit surfaces:
+
+```bash
+cargo run --release --all-features --example mesh3d_scene_benchmark -- \
+    --case lit_fog --policy native --objects 64 --side 32 --frames 120 --trials 3
+```
+
+Replace `lit_fog` with `lit` or `fog` to isolate the two costs, use `lit_smooth`
+for a curved surface with diverse normals, and use `strict` for the unchanged
+strict topology contract. The environment fixtures use the same fixed camera
+as `repeated`, supply actual normals where needed, and log nonzero directional
+light/fog settings. Benchmark source revision, physical GPU and
+binary identity belong with any comparison. Internal modules separate resource
+ownership, initialization, scene/dynamic/particle/field/target entry points,
+frame composition/presentation, numerical validation, styles and test fixtures.
+This reorganization does not change public imports, feature boundaries, shader
+formulas or the exact mandatory GPU-test entry point.
+
+#### GPU diagnostics and the full changing-scene matrix
+
+GPU timestamps are opt-in and require only the adapter's `TIMESTAMP_QUERY`
+feature. Enabling them is not a device requirement on unsupported adapters:
+
+```rust,ignore
+let options = WgpuRendererOptions::new(present_mode, scale_factor)?
+    .with_gpu_timing(true);
+// Initialize with these options, then render normally.
+let submitted_id = report.gpu_timing_id();
+for sample in renderer.collect_gpu_timings().samples() {
+    // Match the ID to the exact submitted Scene3d/FrameComposer report.
+    println!("{:?} {:?}: {:?}", sample.id(), sample.source(), sample.elapsed());
+}
+```
+
+`GpuTimingStatus` distinguishes Disabled, Unavailable and Enabled. Samples cover
+the named GPU render pass, not CPU preflight, texture transfers, query resolution,
+queue waits, monitor scanout or total GPU utilisation. The fixed eight-slot ring
+uses 16 query indices and 256 nominal buffer bytes; backend/query bookkeeping
+is additional. Each submitted reading copies 16 bytes. Collection polls once
+without waiting, returns at most eight samples and allocates no result vector.
+Never match by arrival order. A full ring drops diagnostics, not drawing;
+`gpu_timing_statistics` exposes losses, mapping/interval failures, pending slots,
+readback bytes and CPU collection cost. Recovery discards old pending results.
+Zero duration can mean work below timer resolution; Unavailable is never zero.
+
+`Mesh3dRenderReport::preflight_duration` and `staging_upload_duration` split the
+legacy combined `upload()` CPU interval. `encode_submit` stays CPU time.
+The diagnostic example reports these separately from acquisition and GPU samples:
+
+```bash
+cargo run --release --all-features --example mesh3d_scene_benchmark -- \
+  --case texture_update --policy native --objects 256 --frames 60 --trials 3
+SIM_ENGINE_REQUIRED_ADAPTER_PCI_BUS_ID=0000:01:00.0 \
+  ./scripts/mesh3d_diagnostics_matrix.sh
+```
+
+Replace the PCI address with the adapter being qualified. The matrix takes a
+read-only exact-commit source snapshot and records its executable hash. It
+rejects source changes before publishing a uniquely named result directory;
+failed `.pending` logs remain available. Direct example runs without this
+wrapper are labelled unverified working-tree runs, not exact-SHA evidence.
+
+Fixtures include shared/distinct resources; mostly outside/host-hidden/crossing
+geometry under Native and StrictPortable; immutable/dynamic chunk updates;
+capacity growth; repeated mipmapped tiles; Mask/Blend; region updates; changing
+pre-shaped labels. Growth deliberately creates a fresh small mesh before a
+larger update each frame and counts **both** allocations/uploads. Native
+hardware-clipping totals are reported as unobserved rather than fabricated CPU
+culling. The prepared-label fixture performs no measured reshaping; the separate
+CPU shaping benchmark measures that cost.
+
+Every measured attempt must return Drawn. Slow trials are printed independently;
+skips/output transitions fail the attempt instead of inflating throughput.
+Warmup, diagnostics losses, end-of-trial drain and retained/shared accounting
+are explicit. On timestamp-capable devices, every measured frame must have both
+matched pass samples before a trial qualifies; incomplete readings remain in
+failed-attempt logs, not a successful GPU percentile baseline. Unsupported
+devices explicitly report Unavailable. Query instrumentation adds overhead and is off by default in
+applications. This matrix supplies platform-specific baselines for 0.4.1,
+not a universal 60/100 FPS promise or a replacement for existing release gates.
+
 ### 17. Examples
 
 ```bash
-# Basic renderer integration
+# Minimal window, scene and resize/DPI handling
+cargo run --example first_frame
+
+# Multiple renderer paths and diagnostics
 cargo run --release --example demo
 
 # Menu with Fluid, Gas, Wave, and edge-case workloads
@@ -3238,7 +3307,7 @@ cargo run --release --example cylinder_derivation_3d -- --uncapped --benchmark
 
 The interactive 3D, gallery, and stress examples print their controls at
 startup. `rendering_benchmark_suite --help` lists its fixture and gate flags;
-the minimal `demo` and menu-driven `ui_demo` do not print a universal help
+the multi-path `demo` and menu-driven `ui_demo` do not print a universal help
 banner.
 
 In `editable_textured_3d`, use N for nearest/linear filtering, E for a mesh
@@ -3583,6 +3652,12 @@ automation are repeatable.
 
 ### 28. Known boundaries
 
+- `WgpuRenderer` requires a native surface target at construction. Offscreen
+  targets and capture are supported through that renderer; there is no public
+  surface-free GPU constructor or shared-device multi-window host API.
+- Initialization eagerly creates several drawing subsystems, including retained
+  3D. No lazy-initialization or startup-time guarantee is part of the API.
+
 - Linux with Vulkan is the only release-gated platform/backend contract.
 - A Vulkan adapter is supported only when the mandatory semantic
   fixture passes on that concrete adapter/driver. CI records Mesa software
@@ -3615,6 +3690,22 @@ automation are repeatable.
 - Render-target and trail pixels cannot be reconstructed after device loss.
 
 ### 29. Verification and contribution gate
+
+From a repository checkout, run the maintained local-link check and compile
+the handbook's self-contained Rust recipes through the all-feature doctest
+harness. Repository scripts are excluded from the published crate:
+
+```sh
+python3 scripts/check_documentation.py
+cargo test --doc --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
+```
+
+`no_run` recipes are compiled without opening a window or reading font files.
+`ignore` fragments illustrate integration with existing host variables and are
+not compiled; use the linked complete examples for executable host setup.
+Passing documentation checks does not establish native rendering or performance
+qualification. The CI feature matrix also checks core/fonts-only API docs.
 
 From a clean Sim;Engine repository checkout, the complete local Linux release
 gate is:
@@ -3674,7 +3765,7 @@ and measurement method.
 
 ### 30. Official release procedure
 
-The commands below target the 0.6.0 release. For a later release, substitute its
+The commands below target the 0.6.1 release. For a later release, substitute its
 version and finish its dated changelog and migration notes first. Do not run
 publication or create a tag while review or the exact-commit release gate is
 pending. Run from the Sim-Engine repository, not a consumer checkout, and stop
@@ -3689,6 +3780,8 @@ commit that passed the complete Linux release gate, and never use
 `--allow-dirty` or `--no-verify` for an official release.
 
 #### Prerequisites
+
+- Python 3 is required for the local documentation link checker.
 
 - The version in `Cargo.toml`, the release heading in `CHANGELOG.md`, and the
   versioned links in `README.md` must agree.
@@ -3714,13 +3807,13 @@ case "$(git remote get-url origin)" in
   *) echo 'Wrong Git repository'; false ;;
 esac
 case "$(cargo pkgid --locked)" in
-  *'#sim-engine@0.6.0') ;;
+  *'#sim-engine@0.6.1') ;;
   *) echo 'Wrong repository or package version'; false ;;
 esac
 test -z "$(git status --porcelain --untracked-files=all)"
 test "$(git rev-parse HEAD)" = "$(git rev-parse origin/master)"
-test -z "$(git tag -l v0.6.0)"
-test -z "$(git ls-remote --tags origin refs/tags/v0.6.0)"
+test -z "$(git tag -l v0.6.1)"
+test -z "$(git ls-remote --tags origin refs/tags/v0.6.1)"
 ./scripts/linux_release_gate.sh
 ```
 
@@ -3734,12 +3827,12 @@ grep -Fxq "vcs_sha=$release_sha" \
 grep -Fxq 'status=passed' target/linux-release-evidence/completion.txt
 cargo package --list
 cargo package --locked
-crate=target/package/sim-engine-0.6.0.crate
-tar -xOf "$crate" sim-engine-0.6.0/.cargo_vcs_info.json \
+crate=target/package/sim-engine-0.6.1.crate
+tar -xOf "$crate" sim-engine-0.6.1/.cargo_vcs_info.json \
   | grep -Fq "\"sha1\": \"$release_sha\""
-! tar -xOf "$crate" sim-engine-0.6.0/.cargo_vcs_info.json \
+! tar -xOf "$crate" sim-engine-0.6.1/.cargo_vcs_info.json \
   | grep -Fq '"dirty": true'
-cargo publish -p sim-engine@0.6.0 --registry crates-io --dry-run --locked
+cargo publish -p sim-engine@0.6.1 --registry crates-io --dry-run --locked
 ```
 
 `cargo package` explicitly refreshes the local archive; do not assume a publish
@@ -3757,12 +3850,12 @@ test "$(git rev-parse HEAD)" = "$release_sha" &&
 test -z "$(git status --porcelain --untracked-files=all)" &&
 grep -Fxq "vcs_sha=$release_sha" target/linux-release-evidence/completion.txt &&
 grep -Fxq 'status=passed' target/linux-release-evidence/completion.txt &&
-cargo publish -p sim-engine@0.6.0 --registry crates-io --locked
+cargo publish -p sim-engine@0.6.1 --registry crates-io --locked
 ```
 
 Cargo may time out while waiting for the new version to appear in the registry
 index even after a successful upload. Before retrying, check the crates.io
-package page or run `cargo info sim-engine@0.6.0`; retrying an accepted version
+package page or run `cargo info sim-engine@0.6.1`; retrying an accepted version
 cannot overwrite it.
 
 #### 3. Tag the published commit
@@ -3774,40 +3867,40 @@ release tag for an upload that never succeeded, while the packaged
 ```bash
 test -n "${release_sha:?Use the SHA recorded in the published crate}" &&
 test "$(git rev-parse HEAD)" = "$release_sha" &&
-git tag -a v0.6.0 "$release_sha" -m "Sim;Engine v0.6.0" &&
-test "$(git rev-list -n 1 v0.6.0)" = "$release_sha" &&
-git push origin v0.6.0
+git tag -a v0.6.1 "$release_sha" -m "Sim;Engine v0.6.1" &&
+test "$(git rev-list -n 1 v0.6.1)" = "$release_sha" &&
+git push origin v0.6.1
 ```
 
 Tags for published versions are immutable release history. Never move or
-force-push one. If `v0.6.0` already exists, stop and verify its target instead
+force-push one. If `v0.6.1` already exists, stop and verify its target instead
 of replacing it.
 
 #### 4. Create the GitHub Release and verify public artifacts
 
-Prepare release notes from the `0.6.0` changelog section, then either use the
+Prepare release notes from the `0.6.1` changelog section, then either use the
 GitHub web interface or the GitHub CLI:
 
 ```bash
-gh release create v0.6.0 \
+gh release create v0.6.1 \
   --repo lexawhatt/Sim-Engine \
   --verify-tag \
-  --title "Sim;Engine v0.6.0" \
-  --notes-file /tmp/sim-engine-v0.6.0-notes.md
+  --title "Sim;Engine v0.6.1" \
+  --notes-file /tmp/sim-engine-v0.6.1-notes.md
 ```
 
 Finally verify all four public identities:
 
-- `https://crates.io/crates/sim-engine/0.6.0` shows version 0.6.0;
-- `https://docs.rs/sim-engine/0.6.0` completes successfully;
-- Git tag `v0.6.0` points to `$release_sha`;
+- `https://crates.io/crates/sim-engine/0.6.1` shows version 0.6.1;
+- `https://docs.rs/sim-engine/0.6.1` completes successfully;
+- Git tag `v0.6.1` points to `$release_sha`;
 - the GitHub Release names the same tag and is not marked as a prerelease.
 
 If a serious defect is discovered after publishing, do not attempt to delete
-or overwrite 0.6.0. Yank it and prepare a corrected patch release:
+or overwrite 0.6.1. Yank it and prepare a corrected patch release:
 
 ```bash
-cargo yank --version 0.6.0 sim-engine
+cargo yank --version 0.6.1 sim-engine
 ```
 
 The authoritative external references are Cargo's

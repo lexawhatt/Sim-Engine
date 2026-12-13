@@ -1,6 +1,12 @@
 #![doc = include_str!("../README.md")]
 #![warn(missing_docs)]
 
+// Compile the handbook's complete recipes with all optional APIs available.
+// This module exists only for rustdoc tests and adds no public runtime API.
+#[cfg(all(doctest, feature = "text"))]
+#[doc = include_str!("../DOCUMENTATION.md")]
+mod handbook_examples {}
+
 mod camera;
 mod color;
 mod easing;

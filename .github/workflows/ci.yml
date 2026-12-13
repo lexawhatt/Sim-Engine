@@ -61,6 +61,7 @@ jobs:
         with:
           toolchain: 1.96.0
       - run: cargo test --doc --all-features
+      - run: python3 scripts/check_documentation.py
       - run: cargo test --doc --no-default-features
       - run: cargo test --doc --no-default-features --features fonts
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-default-features --no-deps
