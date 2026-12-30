@@ -201,6 +201,8 @@ pub(super) fn assert_gpu_material_contract(
     assert_camera_relative_sort(&mut fixture);
     assert_varying_alpha(&mut fixture);
     assert_edge_visibility(&mut fixture);
+    assert_disjoint_edge_classification(&mut fixture);
+    assert_layer_preparation(&mut fixture);
     assert_background_and_composition(&mut fixture);
 }
 
@@ -411,6 +413,211 @@ fn assert_edge_visibility(fixture: &mut Fixture<'_>) {
     }
 }
 
+fn assert_layer_preparation(fixture: &mut Fixture<'_>) {
+    let (device, queue, identity, format) = (
+        fixture.device,
+        fixture.queue,
+        &fixture.identity,
+        fixture.format,
+    );
+    let mut low = surface::test_target(device, identity, format, SIZE / 2, SIZE / 2);
+    let full = surface::test_target(device, identity, format, SIZE, SIZE);
+    low.logical_viewport = full.logical_viewport();
+    low.pixels_per_logical = physical_per_logical(0.5);
+    let narrow = surface::test_target(device, identity, format, SIZE / 2, SIZE);
+    let detail = surface::test_target(device, identity, format, SIZE, SIZE);
+    let foreign = surface::test_target(device, &Arc::new(()), format, SIZE, SIZE);
+    let targets = [&low, &full, &detail];
+    let mut base_scene = Scene3d::new(Color::BLACK).unwrap();
+    let mut detail_scene = Scene3d::new(Color::BLACK).unwrap();
+    add(
+        &mut base_scene,
+        &fixture.mesh(false, true, false, None, None),
+        0.0,
+        SurfaceStyle3d::opaque(Color::rgb(1.0, 0.0, 0.0)).unwrap(),
+    );
+    add(
+        &mut detail_scene,
+        &fixture.mesh(false, false, false, None, None),
+        0.0,
+        SurfaceStyle3d::opaque(Color::rgb(0.0, 0.0, 1.0)).unwrap(),
+    );
+    let scenes = [&base_scene, &detail_scene];
+    let revisions = || targets.map(|target| target.color_target().content_id());
+    let renderer = &mut fixture.renderer;
+    for policy in [
+        SurfaceRasterization3d::StrictPortable,
+        SurfaceRasterization3d::Native,
+    ] {
+        let budget = Mesh3dRenderBudget::default().with_surface_policy(policy);
+        let before = revisions();
+        assert!(matches!(
+            renderer.render_layered_passes(
+                device,
+                queue,
+                identity,
+                [&low, &narrow, &detail],
+                scenes,
+                camera(false),
+                [budget; 2],
+                None,
+            ),
+            Err(LayeredRenderError3d::Scene(
+                Mesh3dRenderError::CameraTargetAspectMismatch
+            )),
+        ));
+        assert!(matches!(
+            renderer.render_layered_passes(
+                device,
+                queue,
+                identity,
+                [&low, &foreign, &detail],
+                scenes,
+                camera(false),
+                [budget; 2],
+                None
+            ),
+            Err(LayeredRenderError3d::Scene(
+                Mesh3dRenderError::RendererMismatch
+            )),
+        ));
+        assert!(matches!(
+            renderer.render_layered_passes(
+                device,
+                queue,
+                identity,
+                targets,
+                scenes,
+                camera(false),
+                [budget, budget.with_max_surface_triangles(0)],
+                None
+            ),
+            Err(LayeredRenderError3d::Scene(
+                Mesh3dRenderError::SurfaceTriangleBudgetExceeded { .. }
+            )),
+        ));
+        assert_eq!(revisions(), before);
+        let report = renderer
+            .render_layered_passes(
+                device,
+                queue,
+                identity,
+                targets,
+                scenes,
+                camera(false),
+                [budget; 2],
+                None,
+            )
+            .unwrap();
+        assert_eq!(report.low.preflight(), report.base.preflight());
+        assert_eq!(
+            report.low.preflight().generated_vertex_count() > 0,
+            policy == SurfaceRasterization3d::StrictPortable
+        );
+        let reports = [report.low, report.base, report.detail];
+        for ((target, scene), pass) in targets
+            .into_iter()
+            .zip([&base_scene, &base_scene, &detail_scene])
+            .zip(reports)
+        {
+            assert_eq!(
+                pass.upload(),
+                pass.preflight_duration() + pass.staging_upload_duration()
+            );
+            let pixels = surface::test_read_pixels(device, queue, target);
+            let reference = renderer
+                .render_scene3d(
+                    device,
+                    queue,
+                    identity,
+                    target,
+                    scene,
+                    camera(false),
+                    budget,
+                )
+                .unwrap();
+            assert_eq!(pass.preflight(), reference.preflight());
+            let reference_pixels = surface::test_read_pixels(device, queue, target);
+            assert!(
+                reference_pixels == pixels,
+                "layer changed pixels at {policy:?}"
+            );
+        }
+    }
+}
+
+fn assert_disjoint_edge_classification(fixture: &mut Fixture<'_>) {
+    let edge = create_retained_mesh(
+        fixture.device,
+        fixture.queue,
+        fixture.identity.clone(),
+        Mesh3d::with_display_edges(
+            vec![
+                Vec3::new(-0.75, 0.0, 0.0).unwrap(),
+                Vec3::new(0.75, 0.0, 0.0).unwrap(),
+            ],
+            Vec::new(),
+            vec![MeshEdge3d::new(0, 1).unwrap()],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let face = fixture.mesh(false, false, false, None, None);
+    for policy in [
+        SurfaceRasterization3d::StrictPortable,
+        SurfaceRasterization3d::Native,
+    ] {
+        for (visible, hidden) in [(2.0, 6.0), (1.0, 1.0), (2.0, 2.0)] {
+            let solid =
+                WireframeStyle3d::visible(Color::rgb(0.0, 1.0, 1.0), logical(visible)).unwrap();
+            let dashed = solid
+                .with_hidden(
+                    Color::rgb(1.0, 0.0, 1.0),
+                    logical(hidden),
+                    logical(4.0),
+                    logical(4.0),
+                )
+                .unwrap();
+            for z in [0.0, 0.5, -0.5] {
+                let mut scene = Scene3d::new(Color::BLACK).unwrap();
+                add(
+                    &mut scene,
+                    &face,
+                    0.0,
+                    SurfaceStyle3d::opaque(Color::BLACK).unwrap(),
+                );
+                let id = scene
+                    .try_push(&edge, transform(z), MeshStyle3d::wireframe(solid))
+                    .unwrap();
+                let baseline = fixture.render(&scene, false, policy);
+                scene.set_style(id, MeshStyle3d::wireframe(dashed)).unwrap();
+                let actual = fixture.render(&scene, false, policy);
+                let changed = baseline
+                    .chunks_exact(4)
+                    .zip(actual.chunks_exact(4))
+                    .filter(|(a, b)| a != b)
+                    .count();
+                // Check the entire antialiased footprint, including any wider hidden fringe.
+                if z < 0.0 {
+                    // Six 8-pixel periods begin at x=8. Magenta is invariant
+                    // under the RGBA/BGRA channel swap used by the oracle.
+                    let row = (SIZE * (SIZE / 2) * 4) as usize;
+                    for period in 0..6 {
+                        let dash = row + (8 + 8 * period + 1) * 4;
+                        let gap = dash + 4 * 4;
+                        assert!(actual[dash] > 0 && actual[dash + 2] > 0);
+                        assert_eq!(actual[dash + 1], 0);
+                        assert_eq!(&actual[gap..gap + 4], &baseline[gap..gap + 4]);
+                    }
+                } else {
+                    assert!(baseline.chunks_exact(4).any(|pixel| pixel[1] > 0));
+                    assert_eq!(changed, 0, "{policy:?}, widths {visible}/{hidden}, z={z}");
+                }
+            }
+        }
+    }
+}
+
 fn assert_sorted_blending(
     fixture: &mut Fixture<'_>,
     perspective: bool,
@@ -477,21 +684,18 @@ fn assert_sorted_blending(
     }
     // Coplanar Blend ties use insertion order and neither writes depth.
     let mesh = fixture.mesh(perspective, crossing, false, None, None);
-    let mut scene = Scene3d::new(Color::BLACK).unwrap();
-    add(
-        &mut scene,
-        &mesh,
-        0.0,
-        SurfaceStyle3d::blend(Color::rgba(1.0, 0.0, 0.0, 0.5)).unwrap(),
-    );
-    add(
-        &mut scene,
-        &mesh,
-        0.0,
-        SurfaceStyle3d::blend(Color::rgba(0.0, 0.0, 1.0, 0.5)).unwrap(),
-    );
-    let pixels = fixture.render(&scene, perspective, policy);
-    fixture.expect(&pixels, 31, 28, [0.25, 0.0, 0.5, 1.0]);
+    let red = SurfaceStyle3d::blend(Color::rgba(1.0, 0.0, 0.0, 0.5)).unwrap();
+    let blue = SurfaceStyle3d::blend(Color::rgba(0.0, 0.0, 1.0, 0.5)).unwrap();
+    for (first, second, expected) in [
+        (red, blue, [0.25, 0.0, 0.5, 1.0]),
+        (blue, red, [0.5, 0.0, 0.25, 1.0]),
+    ] {
+        let mut scene = Scene3d::new(Color::BLACK).unwrap();
+        add(&mut scene, &mesh, 0.0, first);
+        add(&mut scene, &mesh, 0.0, second);
+        let pixels = fixture.render(&scene, perspective, policy);
+        fixture.expect(&pixels, 31, 28, expected);
+    }
 }
 
 fn assert_mask_depth(

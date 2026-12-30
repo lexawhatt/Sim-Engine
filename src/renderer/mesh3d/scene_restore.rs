@@ -1,9 +1,61 @@
 //! Transactional scene resource restoration with alias preservation.
 
 use super::{
-    Arc, Mesh3dInstance, Mesh3dResourceError, PreparedRetainedMeshUpload, RetainedMesh3d, Scene3d,
-    Scene3dRestoreReport, Texture3d, texture, upload, upload_prepared_retained_mesh,
+    Arc, Mesh3dResourceError, Scene3d, Scene3dRestoreReport, texture, upload,
+    upload_prepared_retained_mesh,
 };
+
+pub(super) fn staging<T>(count: usize) -> Result<Vec<T>, Mesh3dResourceError> {
+    let bytes = count
+        .checked_mul(std::mem::size_of::<T>())
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or(Mesh3dResourceError::CapacityTooLarge)?;
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| Mesh3dResourceError::HostAllocationFailed {
+            requested_bytes: bytes,
+        })?;
+    Ok(values)
+}
+
+// Sort lightweight borrows first. Large upload records and GPU handles are
+// reserved only for distinct stale allocations. The source scene keeps the
+// keys alive until every replacement has been allocated.
+pub(super) fn distinct_sources<'a, T>(
+    sources: impl Iterator<Item = &'a T> + Clone,
+    key: impl Fn(&T) -> usize,
+) -> Result<Vec<&'a T>, Mesh3dResourceError> {
+    let mut pending = staging(sources.clone().count())?;
+    pending.extend(sources);
+    pending.sort_unstable_by_key(|source| key(source));
+    pending.dedup_by_key(|source| key(source));
+    Ok(pending)
+}
+
+impl Scene3dRestoreReport {
+    pub(super) fn restore_without_upload(scene: &mut Scene3d, identity: &Arc<()>) -> Option<Self> {
+        // Restoring an empty scene still binds future insertions to the new
+        // renderer, both before first use and after removing the last object.
+        if scene.instances.is_empty() {
+            scene.renderer_identity = Some(Arc::clone(identity));
+        }
+        // Insertion and rebinding require one renderer identity for the
+        // entire scene, including all per-instance texture materials.
+        scene
+            .renderer_identity
+            .as_ref()
+            .filter(|id| Arc::ptr_eq(id, identity))
+            .map(|_| Self {
+                object_count: scene.object_count(),
+                migrated_object_count: 0,
+                restored_mesh_count: 0,
+                restored_gpu_bytes: 0,
+                restored_texture_count: 0,
+                restored_texture_bytes: 0,
+            })
+    }
+}
 
 pub(super) fn restore_scene3d_resources(
     device: &wgpu::Device,
@@ -12,107 +64,49 @@ pub(super) fn restore_scene3d_resources(
     renderer_identity: Arc<()>,
     scene: &mut Scene3d,
 ) -> Result<Scene3dRestoreReport, Mesh3dResourceError> {
-    let prepared_textures = texture::prepare_scene_restoration(device, &renderer_identity, scene)?;
-    let mut restored_textures = Vec::new();
-    restored_textures
-        .try_reserve_exact(prepared_textures.len())
-        .map_err(|_| Mesh3dResourceError::HostAllocationFailed {
-            requested_bytes: prepared_textures
-                .len()
-                .saturating_mul(std::mem::size_of::<(usize, Texture3d)>())
-                as u64,
-        })?;
-    let pending_staging_bytes = scene
-        .instances
-        .len()
-        .checked_mul(std::mem::size_of::<(usize, RetainedMesh3d)>())
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .ok_or(Mesh3dResourceError::CapacityTooLarge)?;
-    let prepared_staging_bytes = scene
-        .instances
-        .len()
-        .checked_mul(std::mem::size_of::<(
-            usize,
-            Arc<wgpu::Buffer>,
-            PreparedRetainedMeshUpload,
-        )>())
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .ok_or(Mesh3dResourceError::CapacityTooLarge)?;
-    let restored_staging_bytes = scene
-        .instances
-        .len()
-        .checked_mul(std::mem::size_of::<(usize, RetainedMesh3d)>())
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .ok_or(Mesh3dResourceError::CapacityTooLarge)?;
-    let replacement_staging_bytes = scene
-        .instances
-        .len()
-        .checked_mul(std::mem::size_of::<Mesh3dInstance>())
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .ok_or(Mesh3dResourceError::CapacityTooLarge)?;
-    let mut pending = Vec::<(usize, RetainedMesh3d)>::new();
-    pending
-        .try_reserve_exact(scene.instances.len())
-        .map_err(|_| Mesh3dResourceError::HostAllocationFailed {
-            requested_bytes: pending_staging_bytes,
-        })?;
-    let mut prepared = Vec::<(usize, Arc<wgpu::Buffer>, PreparedRetainedMeshUpload)>::new();
-    prepared
-        .try_reserve_exact(scene.instances.len())
-        .map_err(|_| Mesh3dResourceError::HostAllocationFailed {
-            requested_bytes: prepared_staging_bytes,
-        })?;
-    let mut restored = Vec::<(usize, RetainedMesh3d)>::new();
-    restored
-        .try_reserve_exact(scene.instances.len())
-        .map_err(|_| Mesh3dResourceError::HostAllocationFailed {
-            requested_bytes: restored_staging_bytes,
-        })?;
-    let mut replacement_instances = Vec::new();
-    replacement_instances
-        .try_reserve_exact(scene.instances.len())
-        .map_err(|_| Mesh3dResourceError::HostAllocationFailed {
-            requested_bytes: replacement_staging_bytes,
-        })?;
-    replacement_instances.extend(scene.instances.iter().cloned());
-
-    for instance in &scene.instances {
-        if Arc::ptr_eq(&renderer_identity, &instance.mesh.renderer_identity) {
-            continue;
-        }
-        let key = Arc::as_ptr(&instance.mesh.vertex_buffer) as usize;
-        pending.push((key, instance.mesh.clone()));
+    if let Some(report) = Scene3dRestoreReport::restore_without_upload(scene, &renderer_identity) {
+        return Ok(report);
     }
-    pending.sort_unstable_by_key(|entry| entry.0);
-    pending.dedup_by_key(|entry| entry.0);
+    let prepared_textures = texture::prepare_scene_restoration(device, &renderer_identity, scene)?;
+    let mut restored_textures = staging(prepared_textures.len())?;
+    let pending = distinct_sources(
+        scene
+            .instances
+            .iter()
+            .map(|instance| &instance.mesh)
+            .filter(|mesh| !Arc::ptr_eq(&renderer_identity, &mesh.renderer_identity)),
+        |mesh| Arc::as_ptr(&mesh.vertex_buffer) as usize,
+    )?;
+    let mut prepared = staging(pending.len())?;
+    let mut restored = staging(pending.len())?;
 
     // Complete every device-limit check and caller-scale host allocation
     // before the first replacement GPU resource is created or written.
-    for (key, mesh) in pending {
-        let upload = upload::prepare_restoration(device, &mesh)?;
-        prepared.push((key, Arc::clone(&mesh.vertex_buffer), upload));
+    for mesh in pending {
+        let key = Arc::as_ptr(&mesh.vertex_buffer) as usize;
+        prepared.push((key, upload::prepare_restoration(device, mesh)?));
     }
-    for (key, _old_vertex_buffer, upload) in prepared {
+    for (key, upload) in prepared {
         let replacement =
             upload_prepared_retained_mesh(device, queue, Arc::clone(&renderer_identity), upload);
         restored.push((key, replacement));
     }
     for prepared in prepared_textures {
-        if let Some(chain) = prepared.chain {
-            let restored = texture::upload_chain(
-                device,
-                queue,
-                &renderer_identity,
-                texture_layout,
-                chain,
-                prepared.source.preserves_alpha(),
-            );
-            restored_textures.push((prepared.key, restored));
-        }
+        let restored = texture::upload_chain(
+            device,
+            queue,
+            &renderer_identity,
+            texture_layout,
+            prepared.chain,
+            prepared.preserves_alpha,
+        );
+        restored_textures.push((prepared.key, restored));
     }
 
+    // All fallible work is finished. Rebind in place, preserving the existing
+    // instance capacity and avoiding a second copy of every scene object.
     let mut migrated_object_count = 0;
-    for instance in &mut replacement_instances {
+    for instance in &mut scene.instances {
         let key = Arc::as_ptr(&instance.mesh.vertex_buffer) as usize;
         let previous_material = instance.mesh.material.clone();
         let mut migrated = false;
@@ -136,7 +130,6 @@ pub(super) fn restore_scene3d_resources(
     let restored_gpu_bytes = restored.iter().fold(0_usize, |total, (_, mesh)| {
         total.saturating_add(mesh.gpu_allocation_bytes())
     });
-    scene.instances = replacement_instances;
     scene.renderer_identity = Some(renderer_identity);
     scene.rebuild_resource_keys();
     Ok(Scene3dRestoreReport {

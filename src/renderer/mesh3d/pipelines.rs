@@ -8,6 +8,13 @@ use super::{
 };
 
 impl Mesh3dRenderer {
+    pub(super) fn required_edge_stride(device: &wgpu::Device) -> usize {
+        align_to(
+            std::mem::size_of::<EdgeObjectUniform>(),
+            device.limits().min_uniform_buffer_offset_alignment as usize,
+        )
+    }
+
     pub(in crate::renderer) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sim-engine retained 3D mesh shader"),
@@ -42,10 +49,7 @@ impl Mesh3dRenderer {
                 resource: camera_uniform_buffer.as_entire_binding(),
             }],
         });
-        let edge_object_stride = align_to(
-            std::mem::size_of::<EdgeObjectUniform>(),
-            device.limits().min_uniform_buffer_offset_alignment as usize,
-        );
+        let edge_object_stride = Self::required_edge_stride(device);
         let edge_object_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("sim-engine 3D edge object bind group layout"),
@@ -172,6 +176,7 @@ impl Mesh3dRenderer {
             clipped_surface_buffer: None,
             clipped_surface_capacity: 0,
             surface_frame: SurfaceFrame::default(),
+            layer_detail_frame: SurfaceFrame::default(),
             clipped_visible_edge_pipeline,
             clipped_hidden_edge_pipeline,
             clipped_edge_buffer: None,

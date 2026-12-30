@@ -82,10 +82,10 @@ fn font_bitmap_padding_is_white_transparent_and_geometry_preserves_texel_scale()
         }
         let destination = glyph_destination(&raster, 0.0, 0.0, scale).unwrap();
         assert!(
-            (destination.viewport().width() * scale - (raster.width() + 3) as f32).abs() < 1.0e-5
+            (destination.viewport().width() * scale - (raster.width() + 4) as f32).abs() < 1.0e-5
         );
         assert!(
-            (destination.origin().to_vec2().x * scale - (raster.bearing_x() as f32 - 1.5)).abs()
+            (destination.origin().to_vec2().x * scale - (raster.bearing_x() as f32 - 2.0)).abs()
                 < 1.0e-5
         );
     }

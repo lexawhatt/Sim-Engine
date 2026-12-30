@@ -126,7 +126,7 @@ pub(super) fn validate_points_for_policy(
     Ok(())
 }
 
-fn source_point_error(
+pub(super) fn source_point_error(
     mesh: &Mesh3d,
     vertex_index: usize,
     reason: Mesh3dSurfaceError,

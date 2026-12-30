@@ -56,11 +56,10 @@ impl MeshStyle3d {
 ///
 /// Visible fragments are solid. Fragments occluded beyond the depth buffer's
 /// conservative coplanar tolerance may be drawn with a logical-pixel dash/gap
-/// pattern. Classification uses one implementation depth unit away from the
-/// camera for hidden fragments and one unit toward it for visible fragments,
-/// with visible fragments rendered last. Therefore coplanar and
-/// sub-depth-resolution separations intentionally resolve as visible; this is
-/// raster visibility, not exact analytic solid geometry.
+/// pattern. Both passes bias the edge two implementation depth units toward
+/// the camera. A biased depth at or in front of the surface resolves visible.
+/// Only a strictly greater depth resolves hidden. This is raster visibility,
+/// subject to the precision of the depth buffer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WireframeStyle3d {
     visible_color: Color,

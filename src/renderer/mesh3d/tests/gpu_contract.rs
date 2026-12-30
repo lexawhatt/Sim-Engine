@@ -555,6 +555,16 @@ pub(in crate::renderer) fn assert_gpu_scene_recovery_contract(
     let style = MeshStyle3d::surface(SurfaceStyle3d::opaque(Color::WHITE).unwrap())
         .with_wireframe(WireframeStyle3d::visible(Color::BLACK, logical(1.0)).unwrap());
     let mut scene = Scene3d::new(Color::BLACK).unwrap();
+    // Restoring empty scenes still establishes ownership for future inserts.
+    let (report, allocations) = crate::test_allocations::count(|| {
+        Scene3dRestoreReport::restore_without_upload(&mut scene, &recovery_identity).unwrap()
+    });
+    assert_eq!((report.object_count(), allocations), (0, 0));
+    assert_eq!(
+        scene.try_push(&source_mesh, transform_a, style),
+        Err(Scene3dError::RendererMismatch)
+    );
+    Scene3dRestoreReport::restore_without_upload(&mut scene, &source_identity).unwrap();
     let first_id = scene.try_push(&source_mesh, transform_a, style).unwrap();
     let second_id = scene.try_push(&source_mesh, transform_b, style).unwrap();
     scene.set_visible(second_id, false).unwrap();
@@ -563,16 +573,22 @@ pub(in crate::renderer) fn assert_gpu_scene_recovery_contract(
         validate_mesh_identity(&recovery_identity, scene.instances()[0].mesh()),
         Err(Mesh3dRenderError::RendererMismatch)
     );
+    let object_storage = scene.instances().as_ptr();
+    let (textures, allocations) = crate::test_allocations::count(|| {
+        texture::prepare_scene_restoration(recovery_device, &recovery_identity, &scene).unwrap()
+    });
+    assert!(textures.is_empty());
+    assert_eq!(allocations, 0, "untextured meshes need no texture staging");
+    let renderer = Mesh3dRenderer::new(recovery_device, wgpu::TextureFormat::Rgba8UnormSrgb);
     let report = restore_scene3d_resources(
         recovery_device,
         recovery_queue,
-        &Mesh3dRenderer::new(recovery_device, wgpu::TextureFormat::Rgba8UnormSrgb)
-            .textures
-            .layout,
+        &renderer.textures.layout,
         Arc::clone(&recovery_identity),
         &mut scene,
     )
     .unwrap();
+    assert_eq!(scene.instances().as_ptr(), object_storage);
     assert_eq!(report.object_count(), 2);
     assert_eq!(report.migrated_object_count(), 2);
     assert_eq!(report.restored_mesh_count(), 1);
@@ -603,20 +619,38 @@ pub(in crate::renderer) fn assert_gpu_scene_recovery_contract(
         );
     }
 
-    let no_op_report = restore_scene3d_resources(
-        recovery_device,
-        recovery_queue,
-        &Mesh3dRenderer::new(recovery_device, wgpu::TextureFormat::Rgba8UnormSrgb)
-            .textures
-            .layout,
-        recovery_identity,
-        &mut scene,
-    )
-    .unwrap();
+    let (no_op_report, allocations) = crate::test_allocations::count(|| {
+        restore_scene3d_resources(
+            recovery_device,
+            recovery_queue,
+            &renderer.textures.layout,
+            Arc::clone(&recovery_identity),
+            &mut scene,
+        )
+        .unwrap()
+    });
+    assert_eq!(allocations, 0, "a current scene needs no restore staging");
+    assert_eq!(scene.instances().as_ptr(), object_storage);
     assert_eq!(no_op_report.object_count(), 2);
     assert_eq!(no_op_report.migrated_object_count(), 0);
     assert_eq!(no_op_report.restored_mesh_count(), 0);
     assert_eq!(no_op_report.restored_gpu_bytes(), 0);
+    let retired = scene.remove(first_id).unwrap();
+    scene.remove(second_id).unwrap();
+    assert_eq!(
+        scene.try_push(&source_mesh, transform_a, style),
+        Err(Scene3dError::RendererMismatch)
+    );
+    let (report, allocations) = crate::test_allocations::count(|| {
+        Scene3dRestoreReport::restore_without_upload(&mut scene, &source_identity).unwrap()
+    });
+    assert_eq!((report.object_count(), allocations), (0, 0));
+    assert_eq!(
+        scene.try_push(retired.mesh(), transform_a, style),
+        Err(Scene3dError::RendererMismatch)
+    );
+    let next = scene.try_push(&source_mesh, transform_a, style).unwrap();
+    assert!(next.get() > second_id.get());
 }
 
 #[cfg(test)]

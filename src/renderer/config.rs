@@ -1,11 +1,13 @@
 use super::{
-    Arc, INITIAL_VERTEX_CAPACITY, ImageRenderer, LogicalScreenPosition, Mesh3dRenderer,
-    PhysicalScreenPosition, PipelineResources, RendererConfigurationError, RendererCoordinateError,
-    RendererInitError, RetiredDevice, WgpuRenderer, create_pipeline,
-    create_submitted_particle_unit_buffer, create_vertex_buffer, gpu_timing,
-    preferred_sample_count,
+    Arc, LogicalScreenPosition, PhysicalScreenPosition, RendererConfigurationError,
+    RendererCoordinateError, RendererInitError, RetiredDevice, WgpuRenderer,
 };
-use std::fmt;
+use std::{
+    fmt,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 const DEFAULT_MAX_QUARANTINED_DEVICES: usize = 4;
 const MAX_QUARANTINED_DEVICES: usize = 8;
@@ -304,9 +306,50 @@ pub(super) fn logical_to_physical_screen(
         .ok_or(RendererCoordinateError::NonFiniteConversion)
 }
 
+/// State observed on the previous device before successful replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceRecoveryStatus {
+    /// The previous device completed the requested wait.
+    QueueDrained,
+    /// The backend reported device loss, so draining its queue was unnecessary.
+    DeviceLost,
+}
+
+// Native wgpu 30 can invoke the lost callback and then unwind from
+// Device::poll on a HAL failure. Only retire that confirmed-lost device.
+// Never turn an unrelated panic into a successful queue wait.
+pub(super) fn wait_for_recovery(
+    lost: &AtomicBool,
+    poll: impl FnOnce() -> Result<wgpu::PollStatus, wgpu::PollError>,
+) -> Result<DeviceRecoveryStatus, RendererInitError> {
+    if lost.load(Ordering::Acquire) {
+        return Ok(DeviceRecoveryStatus::DeviceLost);
+    }
+    match catch_unwind(AssertUnwindSafe(poll)) {
+        Ok(result) => recovery_poll_status(result, lost.load(Ordering::Acquire)),
+        Err(_) if lost.load(Ordering::Acquire) => Ok(DeviceRecoveryStatus::DeviceLost),
+        Err(payload) => resume_unwind(payload),
+    }
+}
+
+pub(super) fn recovery_poll_status(
+    result: Result<wgpu::PollStatus, wgpu::PollError>,
+    lost: bool,
+) -> Result<DeviceRecoveryStatus, RendererInitError> {
+    if lost {
+        return Ok(DeviceRecoveryStatus::DeviceLost);
+    }
+    match result {
+        Ok(status) if status.wait_finished() => Ok(DeviceRecoveryStatus::QueueDrained),
+        Ok(_) | Err(wgpu::PollError::Timeout) => Err(RendererInitError::RecoveryTimeout),
+        Err(error) => Err(RendererInitError::RecoveryPoll(error)),
+    }
+}
+
 impl WgpuRenderer {
     /// Requests a replacement logical device for the existing surface and
-    /// recreates all renderer-owned transient pipelines and buffers.
+    /// recreates the 2D pipelines and transient buffers. Retained 3D
+    /// pipelines initialize on demand on the replacement device.
     ///
     /// Every external retained GPU resource deliberately keeps the previous
     /// renderer identity and is rejected until restored after this succeeds.
@@ -328,7 +371,28 @@ impl WgpuRenderer {
     /// Device recovery should therefore remain exceptional rather
     /// than a normal quality switch. Query
     /// [`WgpuRenderer::remaining_device_recoveries`] before attempting it.
+    ///
+    /// Allows up to two seconds for the old queue to drain. The timeout applies
+    /// only to the synchronous device poll, not the whole async operation.
     pub async fn recover_device_and_surface(&mut self) -> Result<(), RendererInitError> {
+        self.recover_device_and_surface_with_timeout(Duration::from_secs(2))
+            .await
+            .map(|_| ())
+    }
+
+    /// Replaces the device with a host-specified timeout for the old queue.
+    ///
+    /// A timeout without a backend loss notification returns
+    /// [`RendererInitError::RecoveryTimeout`] without replacing resources or
+    /// consuming a quarantine slot. A confirmed loss allows replacement to
+    /// proceed. Adapter requests, pipeline creation and surface configuration
+    /// are outside this timeout. The wait itself runs on the calling thread.
+    /// A native backend panic after reporting loss can be handled only in
+    /// builds with panic unwinding. Process aborts cannot be recovered.
+    pub async fn recover_device_and_surface_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<DeviceRecoveryStatus, RendererInitError> {
         if !recovery_quarantine_has_capacity(
             self.retired_devices.len(),
             self.max_quarantined_devices,
@@ -342,150 +406,40 @@ impl WgpuRenderer {
                 requested_bytes: std::mem::size_of::<RetiredDevice>(),
             }
         })?;
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        let adapter = self
-            ._instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: Some(&self.surface),
-                apply_limit_buckets: false,
+        let status = wait_for_recovery(&self.device_lost, || {
+            self.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(timeout),
             })
-            .await
-            .map_err(RendererInitError::RequestAdapter)?;
-        let adapter_info = adapter.get_info();
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("sim-engine recovered device"),
-                required_features: gpu_timing::requested_features(
-                    adapter.features(),
-                    self.gpu_timing_requested,
-                ),
-                required_limits: wgpu::Limits::default(),
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                memory_hints: wgpu::MemoryHints::Performance,
-                trace: wgpu::Trace::Off,
-            })
-            .await
-            .map_err(RendererInitError::RequestDevice)?;
-        let dimension_limit = device.limits().max_texture_dimension_2d;
-        if self.config.width > dimension_limit || self.config.height > dimension_limit {
-            return Err(RendererInitError::SurfaceDimensionsTooLarge {
-                width: self.config.width,
-                height: self.config.height,
-                limit: dimension_limit,
-            });
-        }
-        let mut config = self
-            .surface
-            .get_default_config(&adapter, self.config.width, self.config.height)
-            .ok_or(RendererInitError::NoSurfaceConfig)?;
-        let surface_capabilities = self.surface.get_capabilities(&adapter);
-        let surface_present_mode = select_surface_present_mode(
-            self.requested_present_mode,
-            &surface_capabilities.present_modes,
-        );
-        config.present_mode = surface_present_mode.to_wgpu();
-        let alpha_mode = super::surface_alpha::configure(
-            &mut config,
-            self.requested_surface_alpha,
-            &surface_capabilities,
-        )?;
-        let sample_count = preferred_sample_count(&adapter, config.format);
-        let surface_alpha_output =
-            if self.requested_surface_alpha == super::RendererSurfaceAlpha::Transparent {
-                Some(
-                    super::surface_alpha::SurfaceAlphaOutput::new(
-                        &device,
-                        &config,
-                        sample_count,
-                        alpha_mode,
-                        self.surface_alpha_budget,
-                        self.surface_alpha_allocation_bytes(),
-                    )
-                    .map_err(RendererInitError::SurfaceAlphaStorage)?,
-                )
-            } else {
-                None
-            };
-        let PipelineResources {
-            pipeline,
-            target_pipeline,
-            dynamic_pipeline,
-            particle_pipeline,
-            target_particle_pipeline,
-            heatmap_pipeline,
-            target_heatmap_pipeline,
-            composition_pipelines,
-            target_composition_pipelines,
-            camera_uniform_buffer,
-            camera_bind_group,
-            camera_bind_group_layout,
-            heatmap_uniform_buffer,
-            heatmap_bind_group_layout,
-        } = create_pipeline(&device, config.format, sample_count);
-        let vertex_buffer = Arc::new(create_vertex_buffer(&device, INITIAL_VERTEX_CAPACITY));
-        let particle_unit_buffer = create_submitted_particle_unit_buffer(&device, &queue);
-        let multisample_target = create_multisample_target(&device, &config, sample_count);
-        let image_renderer = ImageRenderer::new(&device, config.format, sample_count);
-        let screen_primitive_pipeline = super::screen_primitives::create_pipeline(
-            &device,
-            &camera_bind_group_layout,
-            config.format,
-            sample_count,
-        );
-        let target_screen_primitive_pipeline = super::screen_primitives::create_pipeline(
-            &device,
-            &camera_bind_group_layout,
-            config.format,
-            1,
-        );
-        let mesh3d_renderer = Mesh3dRenderer::new(&device, config.format);
-        let gpu_timing =
-            gpu_timing::GpuTimingCollector::new(&device, &queue, self.gpu_timing_requested);
-        self.surface.configure(&device, &config);
-
-        self.renderer_identity = Arc::new(());
-        let retired_device = RetiredDevice {
-            _capture: std::mem::take(&mut self.capture_state),
-            _adapter: std::mem::replace(&mut self._adapter, adapter),
-            _device: std::mem::replace(&mut self.device, device),
-            _queue: std::mem::replace(&mut self.queue, queue),
+        })?;
+        let options = WgpuRendererOptions {
+            present_mode: self.requested_present_mode,
+            scale_factor: self.scale_factor,
+            max_quarantined_devices: self.max_quarantined_devices,
+            gpu_timing: self.gpu_timing_requested,
+            surface_alpha: self.requested_surface_alpha,
+            surface_alpha_budget: self.surface_alpha_budget,
         };
-        self.retired_devices.push(retired_device);
-        self.adapter_info = adapter_info;
-        self.config = config;
-        self.surface_alpha_output = surface_alpha_output;
-        self.surface_present_mode = surface_present_mode;
-        self.pipeline = pipeline;
-        self.target_pipeline = target_pipeline;
-        self.dynamic_pipeline = dynamic_pipeline;
-        self.particle_pipeline = particle_pipeline;
-        self.target_particle_pipeline = target_particle_pipeline;
-        self.heatmap_pipeline = heatmap_pipeline;
-        self.target_heatmap_pipeline = target_heatmap_pipeline;
-        self.composition_pipelines = composition_pipelines;
-        self.target_composition_pipelines = target_composition_pipelines;
-        self.image_renderer = image_renderer;
-        self.screen_primitive_pipeline = screen_primitive_pipeline;
-        self.target_screen_primitive_pipeline = target_screen_primitive_pipeline;
-        self.mesh3d_renderer = mesh3d_renderer;
-        self.gpu_timing = gpu_timing;
-        self.camera_uniform_buffer = camera_uniform_buffer;
-        self.camera_bind_group = camera_bind_group;
-        self.camera_bind_group_layout = camera_bind_group_layout;
-        self.heatmap_uniform_buffer = heatmap_uniform_buffer;
-        self.heatmap_bind_group_layout = heatmap_bind_group_layout;
-        self.color_map_cache = None;
-        self.frame_cache.clear();
-        self.vertex_buffer = vertex_buffer;
-        self.particle_unit_buffer = particle_unit_buffer;
-        self.vertex_capacity = INITIAL_VERTEX_CAPACITY;
-        self.multisample_target = multisample_target;
-        self.sample_count = sample_count;
-        self.vertices.clear();
-        self.draw_batches.clear();
-        Ok(())
+        let mut next = Self::from_surface(
+            self._instance.clone(),
+            Arc::clone(&self.surface),
+            self.config.width,
+            self.config.height,
+            options,
+            self.surface_alpha_allocation_bytes(),
+        )
+        .await?;
+        next.set_frame_cache_budget(self.frame_cache_budget());
+        next.pre_present_notify = self.pre_present_notify.take();
+        next.retired_devices = std::mem::take(&mut self.retired_devices);
+        let previous = std::mem::replace(self, next);
+        self.retired_devices.push(RetiredDevice {
+            _capture: previous.capture_state,
+            _adapter: previous._adapter,
+            _device: previous.device,
+            _queue: previous.queue,
+        });
+        Ok(status)
     }
 }
 

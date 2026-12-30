@@ -11,6 +11,8 @@ use super::{
 
 const IMAGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
+pub(super) mod mapped;
+pub use mapped::{ImageVertex2d, TexturedPolygon2d, WorldSprite2d, WorldSpriteBatch2d};
 mod updates;
 pub(super) use updates::{batch_retained_bytes, update_image_batch_resources};
 mod proof;
@@ -126,6 +128,10 @@ impl ImageTexelRect {
 }
 
 /// Texture filtering used by a composed image or atlas region.
+///
+/// Drawing maps the edges of a 2D region to the edges of the destination.
+/// Sample coordinates use the pixel center, clamped to the outer texel
+/// centers of that region after interpolation to isolate nearby entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ImageSampling {
     /// Preserve exact texel boundaries for pixel art and masks.
@@ -212,7 +218,7 @@ pub enum ImageError {
     RecoverySourceMismatch,
     /// A partial update does not fit in the image.
     UpdateRegionOutOfBounds,
-    /// A sprite source rectangle or tint is invalid for its image.
+    /// Invalid sprite geometry, source region, tint, convex boundary or UV.
     InvalidSprite,
     /// Draw translation is outside the portable envelope or tint is not normalized.
     InvalidPlacement,
@@ -253,7 +259,7 @@ impl fmt::Display for ImageError {
                 )
             }
             Self::UpdateRegionOutOfBounds => write!(formatter, "image update is out of bounds"),
-            Self::InvalidSprite => write!(formatter, "image sprite source or tint is invalid"),
+            Self::InvalidSprite => write!(formatter, "invalid image geometry, source, UV or tint"),
             Self::InvalidPlacement => {
                 write!(formatter, "image batch translation or tint is invalid")
             }
@@ -583,6 +589,16 @@ pub(super) struct ImageInstance {
 }
 
 impl ImageInstance {
+    fn from_sprite(sprite: ImageSprite2d) -> Self {
+        let origin = sprite.destination.origin().to_vec2();
+        let viewport = sprite.destination.viewport();
+        Self {
+            destination: [origin.x, origin.y, viewport.width(), viewport.height()],
+            uv_rect: mapped::region(sprite.source),
+            tint: sprite.tint.to_array(),
+        }
+    }
+
     const ATTRIBUTES: [wgpu::VertexAttribute; 3] =
         wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
     const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
@@ -601,6 +617,28 @@ pub(super) struct ImageUniform {
     pub(super) world_clip_x: [f32; 4],
     pub(super) world_clip_y: [f32; 4],
     pub(super) world_mode: [f32; 4],
+}
+
+impl ImageUniform {
+    pub(super) fn screen(destination: [f32; 4], source: ImageTexelRect, tint: Color) -> Self {
+        Self {
+            destination,
+            uv_rect: mapped::region(source),
+            tint: tint.to_array(),
+            world_clip_x: [0.0; 4],
+            world_clip_y: [0.0; 4],
+            world_mode: [0.0; 4],
+        }
+    }
+
+    pub(super) fn world(corners: [Vec2; 4], source: ImageTexelRect, tint: Color) -> Self {
+        Self {
+            world_clip_x: corners.map(|corner| corner.x),
+            world_clip_y: corners.map(|corner| corner.y),
+            world_mode: [1.0, 0.0, 0.0, 0.0],
+            ..Self::screen([0.0; 4], source, tint)
+        }
+    }
 }
 
 pub(super) fn batch_uniform(
@@ -629,6 +667,7 @@ pub(super) fn batch_uniform(
 
 pub(super) struct ImageRenderer {
     pub(super) pipeline: wgpu::RenderPipeline,
+    pub(super) mapped_pipeline: wgpu::RenderPipeline,
     pub(super) batch_pipeline: wgpu::RenderPipeline,
     pub(super) bind_group_layout: wgpu::BindGroupLayout,
     nearest_sampler: wgpu::Sampler,
@@ -757,6 +796,7 @@ impl ImageRenderer {
         });
         Self {
             pipeline,
+            mapped_pipeline: mapped::pipeline(device, &layout, format, sample_count),
             batch_pipeline,
             bind_group_layout,
             nearest_sampler,
@@ -1040,21 +1080,7 @@ pub(super) fn create_image_batch_resources(
                 .saturating_mul(std::mem::size_of::<ImageInstance>()),
         })?;
     for sprite in &sprites {
-        let origin = sprite.destination.origin().to_vec2();
-        let viewport = sprite.destination.viewport();
-        let image_width = image.width as f32;
-        let image_height = image.height as f32;
-        let source = sprite.source;
-        let instance = ImageInstance {
-            destination: [origin.x, origin.y, viewport.width(), viewport.height()],
-            uv_rect: [
-                (source.x as f32 + 0.5) / image_width,
-                (source.y as f32 + 0.5) / image_height,
-                (source.x as f32 + source.width as f32 - 0.5) / image_width,
-                (source.y as f32 + source.height as f32 - 0.5) / image_height,
-            ],
-            tint: sprite.tint.to_array(),
-        };
+        let instance = ImageInstance::from_sprite(*sprite);
         if !instance
             .destination
             .iter()

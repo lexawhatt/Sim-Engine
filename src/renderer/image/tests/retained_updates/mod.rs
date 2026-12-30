@@ -51,6 +51,7 @@ pub(in crate::renderer) async fn verify_retained_ui_updates(
     format: wgpu::TextureFormat,
     sample_count: u32,
 ) {
+    mapped::verify_sampling(device, queue, format, sample_count);
     scissor::verify_scissor_edges(device, queue, format, sample_count).await;
     #[cfg(feature = "text")]
     text::verify_font_coverage(device, queue, format, sample_count).await;

@@ -151,45 +151,70 @@ fn validate_tessellated_budget(
     Ok(())
 }
 
-pub(super) fn screen_clip_to_scissor(
-    screen_clip: ScreenClipRect,
-    viewport: LogicalViewport,
-    scale_factor: f32,
-) -> Option<ScissorRect> {
-    let rect = screen_clip.rect();
-    if !rect.min.is_finite()
-        || !rect.max.is_finite()
-        || !scale_factor.is_finite()
-        || scale_factor <= 0.0
-    {
-        return None;
-    }
-    let rect = rect.normalized();
-    let physical_width = (viewport.width() * scale_factor).round();
-    let physical_height = (viewport.height() * scale_factor).round();
-
-    let min_x = (rect.min.x * scale_factor)
-        .floor()
-        .clamp(0.0, physical_width);
-    let min_y = (rect.min.y * scale_factor)
-        .floor()
-        .clamp(0.0, physical_height);
-    let max_x = (rect.max.x * scale_factor)
-        .ceil()
-        .clamp(0.0, physical_width);
-    let max_y = (rect.max.y * scale_factor)
-        .ceil()
-        .clamp(0.0, physical_height);
-    if max_x <= min_x || max_y <= min_y {
-        return None;
+impl ScissorRect {
+    fn from_bounds(x: u32, y: u32, max_x: u32, max_y: u32) -> Option<Self> {
+        // Disjoint clips can leave either maximum below the corresponding minimum.
+        if max_x <= x || max_y <= y {
+            return None;
+        }
+        Some(Self {
+            x,
+            y,
+            width: max_x - x,
+            height: max_y - y,
+        })
     }
 
-    Some(ScissorRect {
-        x: min_x as u32,
-        y: min_y as u32,
-        width: (max_x - min_x) as u32,
-        height: (max_y - min_y) as u32,
-    })
+    fn from_logical_bounds(min: Vec2, max: Vec2, scale: f32) -> Option<Self> {
+        if !min.is_finite() || !max.is_finite() || !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        // Conversion to u32 clamps to the physical coordinate domain.
+        Self::from_bounds(
+            (min.x * scale).floor() as u32,
+            (min.y * scale).floor() as u32,
+            (max.x * scale).ceil() as u32,
+            (max.y * scale).ceil() as u32,
+        )
+    }
+
+    pub(super) fn intersection(self, other: Self) -> Option<Self> {
+        Self::from_bounds(
+            self.x.max(other.x),
+            self.y.max(other.y),
+            self.x
+                .saturating_add(self.width)
+                .min(other.x.saturating_add(other.width)),
+            self.y
+                .saturating_add(self.height)
+                .min(other.y.saturating_add(other.height)),
+        )
+    }
+
+    /// Restrict the existing target scissor to a viewport-local logical clip.
+    pub(super) fn clipped(
+        self,
+        origin: Vec2,
+        viewport: LogicalViewport,
+        scale: f32,
+        clip: ScreenClipRect,
+    ) -> Option<Self> {
+        let rect = clip.rect().normalized();
+        let min = Vec2::new(rect.min.x.max(0.0), rect.min.y.max(0.0));
+        let max = Vec2::new(
+            rect.max.x.min(viewport.width()),
+            rect.max.y.min(viewport.height()),
+        );
+        if min.x >= max.x || min.y >= max.y {
+            return None;
+        }
+        // Preserve the fractional origin until both absolute edges are known.
+        self.intersection(Self::from_logical_bounds(
+            origin + min,
+            origin + max,
+            scale,
+        )?)
+    }
 }
 
 pub(super) fn logical_viewport_scissor(
@@ -199,49 +224,33 @@ pub(super) fn logical_viewport_scissor(
     target_width: u32,
     target_height: u32,
 ) -> Option<ScissorRect> {
-    if !origin.is_finite() || !scale_factor.is_finite() || scale_factor <= 0.0 {
-        return None;
-    }
-    let max = origin + viewport.size();
-    if !max.is_finite() {
-        return None;
-    }
-    let min_x = (origin.x * scale_factor)
-        .floor()
-        .clamp(0.0, target_width as f32);
-    let min_y = (origin.y * scale_factor)
-        .floor()
-        .clamp(0.0, target_height as f32);
-    let max_x = (max.x * scale_factor)
-        .ceil()
-        .clamp(0.0, target_width as f32);
-    let max_y = (max.y * scale_factor)
-        .ceil()
-        .clamp(0.0, target_height as f32);
-    if max_x <= min_x || max_y <= min_y {
-        return None;
-    }
-    Some(ScissorRect {
-        x: min_x as u32,
-        y: min_y as u32,
-        width: (max_x - min_x) as u32,
-        height: (max_y - min_y) as u32,
-    })
+    let target = ScissorRect {
+        x: 0,
+        y: 0,
+        width: target_width,
+        height: target_height,
+    };
+    target.intersection(ScissorRect::from_logical_bounds(
+        origin,
+        origin + viewport.size(),
+        scale_factor,
+    )?)
 }
 
-pub(super) fn offset_scissor(local: ScissorRect, viewport: ScissorRect) -> Option<ScissorRect> {
-    let x = viewport.x.saturating_add(local.x);
-    let y = viewport.y.saturating_add(local.y);
-    let viewport_max_x = viewport.x.saturating_add(viewport.width);
-    let viewport_max_y = viewport.y.saturating_add(viewport.height);
-    let max_x = x.saturating_add(local.width).min(viewport_max_x);
-    let max_y = y.saturating_add(local.height).min(viewport_max_y);
-    (max_x > x && max_y > y).then_some(ScissorRect {
-        x,
-        y,
-        width: max_x - x,
-        height: max_y - y,
-    })
+#[cfg(test)]
+pub(super) fn screen_clip_to_scissor(
+    clip: ScreenClipRect,
+    viewport: LogicalViewport,
+    scale: f32,
+) -> Option<ScissorRect> {
+    let width = (viewport.width() * scale).round() as u32;
+    let height = (viewport.height() * scale).round() as u32;
+    logical_viewport_scissor(Vec2::ZERO, viewport, scale, width, height)?.clipped(
+        Vec2::ZERO,
+        viewport,
+        scale,
+        clip,
+    )
 }
 
 fn tessellate_circle(circle: &Circle, vertices: &mut Vec<Vertex>) -> Result<(), TessellationError> {
@@ -1367,10 +1376,9 @@ fn rounded_rect_points(
     rect: Rect,
     corner_radius: f32,
 ) -> Result<Vec<WorldPoint>, TessellationError> {
-    let radius = corner_radius
-        .max(0.0)
-        .min(rect.width().abs() * 0.5)
-        .min(rect.height().abs() * 0.5);
+    let half_width = rect.width().abs() * 0.5;
+    let half_height = rect.height().abs() * 0.5;
+    let radius = corner_radius.max(0.0).min(half_width).min(half_height);
 
     if radius <= 0.0 {
         let mut points = Vec::new();
@@ -1396,9 +1404,18 @@ fn rounded_rect_points(
     ];
 
     let mut points = Vec::new();
-    reserve_items(&mut points, CORNER_SEGMENTS * 4 + 1)?;
+    reserve_items(&mut points, (CORNER_SEGMENTS + 1) * 4 + 1)?;
     for (corner_index, (corner, inward)) in corners.into_iter().enumerate() {
-        for unit in unit_quarter_circle_points() {
+        // A capsule or circle has no straight edge between adjacent arcs
+        // on a fully rounded axis. Emit their shared tangent only once, at
+        // the start of the next arc, so both fan triangles use one anchor.
+        let half_side = if corner_index.is_multiple_of(2) {
+            half_width
+        } else {
+            half_height
+        };
+        let samples = CORNER_SEGMENTS + usize::from(radius < half_side);
+        for unit in &unit_quarter_circle_points()[..samples] {
             let unit = match corner_index {
                 0 => *unit,
                 1 => Vec2::new(-unit.y, unit.x),

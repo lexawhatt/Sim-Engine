@@ -10,11 +10,13 @@ pub(in crate::renderer) use sharing::assert_gpu_binding_sharing_contract;
 fn empty_lifetime_recycling_retains_allocations_and_releases_mutable_borrows() {
     let scene = Scene::new(Color::BLACK).unwrap();
     let mut items = Vec::with_capacity(8);
-    items.push(FrameItem::Scene {
-        scene: &scene,
-        camera: Camera2d::default(),
+    items.push(FrameItem {
         options: FramePassOptions::default(),
         insertion: 0,
+        payload: FramePayload::Scene {
+            scene: &scene,
+            camera: Camera2d::default(),
+        },
     });
     let pointer = items.as_ptr().cast::<()>();
     let recycled: Vec<FrameItem<'static>> = recycle_items(items);
@@ -66,18 +68,7 @@ fn late_transform_failure_accounts_grown_batches_before_idle_eviction() {
     let viewport = LogicalViewport::new(64.0, 64.0).unwrap();
     let camera = Camera2d::new(Vec2::ZERO, 1.0e10).unwrap();
     let uniform = CameraUniform::new(camera, viewport).unwrap();
-    let resolved = ResolvedViewport {
-        viewport,
-        origin: Vec2::ZERO,
-        scissor: ScissorRect {
-            x: 0,
-            y: 0,
-            width: 64,
-            height: 64,
-        },
-        item_clip: None,
-        item_clipped_out: false,
-    };
+    let resolved = ResolvedViewport::new(viewport, Vec2::ZERO, None, 1.0, 64, 64).unwrap();
     for budget in [
         FrameCacheBudget::default(),
         FrameCacheBudget::new(0, 0, 0, 0),
@@ -188,18 +179,7 @@ fn geometry_recycling_preserves_batch_and_ready_storage() {
         vertex_count: 3,
         batches,
         camera_uniform: CameraUniform::new(Camera2d::default(), viewport).unwrap(),
-        viewport: ResolvedViewport {
-            viewport,
-            origin: Vec2::ZERO,
-            scissor: ScissorRect {
-                x: 0,
-                y: 0,
-                width: 32,
-                height: 32,
-            },
-            item_clip: None,
-            item_clipped_out: false,
-        },
+        viewport: ResolvedViewport::new(viewport, Vec2::ZERO, None, 1.0, 32, 32).unwrap(),
     }));
     let ready_pointer = ready.as_ptr().cast::<()>();
     let mut pool = Vec::with_capacity(1);

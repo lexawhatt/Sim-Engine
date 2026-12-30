@@ -1,12 +1,10 @@
-//! Minimal windowed integration. Rendering errors exit; see the recovery guide
-//! and larger examples for restoring retained resources after device loss.
-
-use std::{error::Error, sync::Arc};
-
+//! Draw an eclipse. Copy this file into src/main.rs with the README manifest.
+//! Try moving the second circle or drawing the two circles in reverse order.
 use sim_engine::{
-    Camera2d, Color, FrameBudget, FramePassOptions, Scene, ShapeStyle, Vec2, WgpuRenderer,
-    WgpuRendererOptions,
+    Camera2d, Color, FrameBudget, FramePassOptions, RenderStatus, RendererPresentMode, Scene,
+    SceneError, ShapeStyle, Vec2, WgpuRenderer, WgpuRendererOptions,
 };
+use std::{error::Error, sync::Arc};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
@@ -15,53 +13,53 @@ use winit::{
     window::{Window, WindowId},
 };
 
-type AppResult<T> = Result<T, Box<dyn Error>>;
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-struct View {
-    window: Arc<Window>,
-    renderer: WgpuRenderer,
-    scene: Scene,
-    camera: Camera2d,
+// This part runs without a GPU. Later commands cover earlier ones.
+fn eclipse() -> std::result::Result<Scene, SceneError> {
+    let sky = Color::rgb8(18, 24, 50);
+    let mut scene = Scene::new(sky)?;
+    let sun = ShapeStyle::filled(Color::rgb8(255, 193, 91));
+    scene.try_circle(Vec2::ZERO, 112.0, sun)?;
+    scene.try_circle(Vec2::new(38.0, 22.0), 106.0, ShapeStyle::filled(sky))?;
+    for (x, y) in [
+        (-210., 92.),
+        (-156., -105.),
+        (128., 128.),
+        (185., -63.),
+        (200., -80.),
+    ] {
+        scene.try_circle(Vec2::new(x, y), 2.5, ShapeStyle::filled(Color::WHITE))?;
+    }
+    Ok(scene)
 }
 
-impl View {
-    fn new(event_loop: &ActiveEventLoop) -> AppResult<Self> {
-        let window = Arc::new(
-            event_loop.create_window(
-                Window::default_attributes()
-                    .with_title("Sim;Engine - first frame")
-                    .with_inner_size(LogicalSize::new(800.0, 600.0)),
-            )?,
-        );
+struct WindowState {
+    window: Arc<Window>,
+    renderer: WgpuRenderer,
+}
+
+impl WindowState {
+    fn open(events: &ActiveEventLoop) -> Result<Self> {
+        let attributes = Window::default_attributes()
+            .with_title("Sim;Engine - Eclipse")
+            .with_inner_size(LogicalSize::new(800, 600));
+        let window = Arc::new(events.create_window(attributes)?);
         let size = window.inner_size();
-        let options = WgpuRendererOptions::new(
-            sim_engine::RendererPresentMode::Vsync,
-            window.scale_factor(),
-        )?;
+        let options = WgpuRendererOptions::new(RendererPresentMode::Vsync, window.scale_factor())?;
         let mut renderer = pollster::block_on(WgpuRenderer::new_with_options(
             window.clone(),
             size.width,
             size.height,
             options,
         ))?;
-        let notify_window = window.clone();
-        renderer.set_pre_present_notify(move || notify_window.pre_present_notify());
-        let mut scene = Scene::new(Color::rgb8(12, 14, 18))?;
-        scene.try_circle(
-            Vec2::ZERO,
-            60.0,
-            ShapeStyle::filled(Color::rgb8(86, 195, 255)),
-        )?;
+        let notify = window.clone();
+        renderer.set_pre_present_notify(move || notify.pre_present_notify());
         window.request_redraw();
-        Ok(Self {
-            window,
-            renderer,
-            scene,
-            camera: Camera2d::new(Vec2::ZERO, 1.0)?,
-        })
+        Ok(Self { window, renderer })
     }
 
-    fn handle_event(&mut self, event: WindowEvent) -> AppResult<()> {
+    fn update(&mut self, event: WindowEvent, scene: &Scene) -> Result<()> {
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
             return Ok(());
@@ -76,13 +74,12 @@ impl View {
                 self.window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
+                let camera = Camera2d::new(Vec2::ZERO, 1.0)?;
                 let mut frame = self
                     .renderer
-                    .begin_frame(self.scene.background(), FrameBudget::default())?;
-                frame.draw_scene(&self.scene, self.camera, FramePassOptions::default())?;
-                let report = frame.present()?;
-                if let sim_engine::RenderStatus::Skipped(_) = report.status() {
-                    // Retry on a later event-loop turn; skipped is not drawn.
+                    .begin_frame(scene.background(), FrameBudget::default())?;
+                frame.draw_scene(scene, camera, FramePassOptions::default())?;
+                if let RenderStatus::Skipped(_) = frame.present()?.status() {
                     self.window.request_redraw();
                 }
             }
@@ -92,43 +89,43 @@ impl View {
     }
 }
 
-#[derive(Default)]
-struct Application {
-    view: Option<View>,
-    error: Option<Box<dyn Error>>,
+struct App {
+    scene: Scene,
+    state: Option<WindowState>,
+    result: Result<()>,
 }
 
-impl ApplicationHandler for Application {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.view.is_none() {
-            match View::new(event_loop) {
-                Ok(view) => self.view = Some(view),
+impl ApplicationHandler for App {
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        if self.state.is_none() {
+            match WindowState::open(events) {
+                Ok(state) => self.state = Some(state),
                 Err(error) => {
-                    self.error = Some(error);
-                    event_loop.exit();
+                    self.result = Err(error);
+                    events.exit();
                 }
             }
         }
     }
-
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        let Some(view) = self.view.as_mut().filter(|view| view.window.id() == id) else {
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(state) = self.state.as_mut().filter(|s| s.window.id() == id) else {
             return;
         };
         if matches!(event, WindowEvent::CloseRequested) {
-            event_loop.exit();
-        } else if let Err(error) = view.handle_event(event) {
-            self.error = Some(error);
-            event_loop.exit();
+            events.exit();
+        } else if let Err(error) = state.update(event, &self.scene) {
+            self.result = Err(error);
+            events.exit();
         }
     }
 }
 
-fn main() -> AppResult<()> {
-    let mut application = Application::default();
-    EventLoop::new()?.run_app(&mut application)?;
-    match application.error {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+fn main() -> Result<()> {
+    let mut app = App {
+        scene: eclipse()?,
+        state: None,
+        result: Ok(()),
+    };
+    EventLoop::new()?.run_app(&mut app)?;
+    app.result
 }

@@ -22,7 +22,7 @@ fn budget_requires_space_for_a_glyph_and_clip_span() {
         GlyphBatchBudget::new(1, 0, minimum),
         Err(GlyphError::InvalidBudget)
     );
-    assert!(image_budget(GlyphBatchBudget::new(1, 1, minimum).unwrap(), 2).is_err());
+    assert!(image_budget(GlyphBatchBudget::new(1, 1, minimum).unwrap(), 1, 2).is_err());
 }
 
 #[test]

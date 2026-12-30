@@ -2,11 +2,12 @@
 
 use super::upload_changes::UploadSpan;
 use super::{
-    Arc, Camera3d, Camera3dUniform, Color, EdgeObjectUniform, GpuTimingSource, Instant,
-    LogicalPixels, Mesh3dRenderBudget, Mesh3dRenderError, Mesh3dRenderReport, Mesh3dRenderer,
-    MeshColorGpu, MeshInstanceGpu, RenderTarget3d, Scene3d, SurfaceClipEdge, SurfaceClipVertex,
-    SurfaceEnvironmentGpu, SurfaceFrame, SurfaceLightingVertex, TextureMaterial3d,
-    buffer_capacity_fits, encode_ordered_scene_pass, gpu_timing, material, surface, texture,
+    Arc, Camera3d, Camera3dUniform, Color, Duration, EdgeObjectUniform, GpuTimingSource, Instant,
+    LayeredRenderError3d, LayeredRenderReport3d, LogicalPixels, Mesh3dRenderBudget,
+    Mesh3dRenderError, Mesh3dRenderReport, Mesh3dRenderer, MeshColorGpu, MeshInstanceGpu,
+    RenderTarget3d, Scene3d, SurfaceClipEdge, SurfaceClipVertex, SurfaceEnvironmentGpu,
+    SurfaceFrame, SurfaceLightingVertex, TextureMaterial3d, buffer_capacity_fits,
+    encode_ordered_scene_pass, gpu_timing, layers, material, surface, texture,
     validate_camera_target_aspect, validate_target_identity,
 };
 
@@ -22,6 +23,67 @@ pub(super) fn edge_uniform_object_count(scene: &Scene3d) -> usize {
     }
 }
 
+fn camera_for_target(
+    renderer_identity: &Arc<()>,
+    target: &RenderTarget3d,
+    camera: Camera3d,
+) -> Result<Camera3dUniform, Mesh3dRenderError> {
+    validate_target_identity(renderer_identity, target)?;
+    validate_camera_target_aspect(camera, target.logical_viewport())?;
+    Camera3dUniform::new(
+        camera,
+        target.width(),
+        target.height(),
+        target.pixels_per_logical(),
+    )
+}
+
+// Scoped to a single rendering call. Its geometry lives in the corresponding
+// renderer scratch slot, never reused as a proof across scene mutations.
+struct PreparedPass<'a> {
+    target: &'a RenderTarget3d,
+    scene: &'a Scene3d,
+    camera_uniform: Camera3dUniform,
+    budget: Mesh3dRenderBudget,
+    preflight_duration: Duration,
+    previous_surface_capacities: [usize; 6],
+}
+
+impl<'a> PreparedPass<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
+        device: &wgpu::Device,
+        renderer_identity: &Arc<()>,
+        target: &'a RenderTarget3d,
+        scene: &'a Scene3d,
+        camera: Camera3d,
+        budget: Mesh3dRenderBudget,
+        edge_object_stride: usize,
+        scratch: &mut SurfaceFrame,
+    ) -> Result<Self, Mesh3dRenderError> {
+        let start = Instant::now();
+        let previous_surface_capacities = scratch.capacity_bytes();
+        let camera_uniform = Mesh3dRenderer::prepare_frame(
+            device,
+            renderer_identity,
+            target,
+            scene,
+            camera,
+            budget,
+            edge_object_stride,
+            scratch,
+        )?;
+        Ok(Self {
+            target,
+            scene,
+            camera_uniform,
+            budget,
+            previous_surface_capacities,
+            preflight_duration: start.elapsed(),
+        })
+    }
+}
+
 impl Mesh3dRenderer {
     pub(super) fn retained_frame_cpu_bytes(&self) -> usize {
         self.instances
@@ -29,6 +91,7 @@ impl Mesh3dRenderer {
             .saturating_mul(std::mem::size_of::<MeshInstanceGpu>())
             .saturating_add(self.edge_object_bytes.capacity())
             .saturating_add(self.surface_frame.retained_cpu_bytes())
+            .saturating_add(self.layer_detail_frame.retained_cpu_bytes())
     }
 
     pub(super) fn retained_frame_gpu_bytes(&self) -> usize {
@@ -49,7 +112,6 @@ impl Mesh3dRenderer {
     }
 
     pub(super) fn preflight_scene3d(
-        &self,
         device: &wgpu::Device,
         renderer_identity: &Arc<()>,
         target: &RenderTarget3d,
@@ -65,7 +127,7 @@ impl Mesh3dRenderer {
             scene,
             camera,
             budget,
-            self.edge_object_stride,
+            Self::required_edge_stride(device),
             &mut frame,
         )?;
         Ok((camera, frame))
@@ -84,14 +146,7 @@ impl Mesh3dRenderer {
     ) -> Result<Camera3dUniform, Mesh3dRenderError> {
         frame.reset();
         let result = (|| {
-            validate_target_identity(renderer_identity, target)?;
-            validate_camera_target_aspect(camera, target.logical_viewport())?;
-            let mut camera_uniform = Camera3dUniform::new(
-                camera,
-                target.width(),
-                target.height(),
-                target.pixels_per_logical(),
-            )?;
+            let mut camera_uniform = camera_for_target(renderer_identity, target, camera)?;
             if scene.visible_object_count() > u32::MAX as usize {
                 return Err(Mesh3dRenderError::InstanceCapacityTooLarge);
             }
@@ -224,15 +279,9 @@ impl Mesh3dRenderer {
         scene: &Scene3d,
         camera: Camera3d,
         budget: Mesh3dRenderBudget,
-        mut gpu_timing: Option<&mut gpu_timing::GpuTimingCollector>,
+        gpu_timing: Option<&mut gpu_timing::GpuTimingCollector>,
     ) -> Result<Mesh3dRenderReport, Mesh3dRenderError> {
-        let upload_started_at = Instant::now();
-        let previous_surface_capacities = self.surface_frame.capacity_bytes();
-        let previous_instance_bytes =
-            self.instances.capacity() * std::mem::size_of::<MeshInstanceGpu>();
-        let previous_edge_bytes = self.edge_object_bytes.capacity();
-        let previous_frame_gpu_bytes = self.retained_frame_gpu_bytes();
-        let camera_uniform = Self::prepare_frame(
+        let pass = PreparedPass::prepare(
             device,
             renderer_identity,
             target,
@@ -242,7 +291,100 @@ impl Mesh3dRenderer {
             self.edge_object_stride,
             &mut self.surface_frame,
         )?;
-        let preflight_duration = upload_started_at.elapsed();
+        self.submit_prepared(device, queue, pass, gpu_timing)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_layered_passes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer_identity: &Arc<()>,
+        [low_target, base_target, detail_target]: [&RenderTarget3d; 3],
+        [base, detail]: [&Scene3d; 2],
+        camera: Camera3d,
+        budgets: [Mesh3dRenderBudget; 2],
+        mut gpu_timing: Option<&mut gpu_timing::GpuTimingCollector>,
+    ) -> Result<LayeredRenderReport3d, LayeredRenderError3d> {
+        let [base_budget, detail_budget] = budgets.map(|budget| budget.with_existing_depth(false));
+        let start = Instant::now();
+        layers::validate_surface_modes(base)?;
+        let base_modes_duration = start.elapsed();
+        let start = Instant::now();
+        layers::validate_surface_modes(detail)?;
+        let detail_modes_duration = start.elapsed();
+        let mut low_pass = PreparedPass::prepare(
+            device,
+            renderer_identity,
+            low_target,
+            base,
+            camera,
+            base_budget,
+            self.edge_object_stride,
+            &mut self.surface_frame,
+        )?;
+
+        low_pass.preflight_duration += base_modes_duration;
+        // The same scene, camera, budget and clip-space geometry are used
+        // twice. Only edge proofs depend on viewport pixels, and layered
+        // scenes forbid edges. Still validate both target identities, aspects
+        // and uniform ranges independently.
+        let start = Instant::now();
+        let mut native_camera = camera_for_target(renderer_identity, base_target, camera)?;
+        native_camera.environment = low_pass.camera_uniform.environment;
+        let native_pass = PreparedPass {
+            target: base_target,
+            scene: base,
+            camera_uniform: native_camera,
+            budget: base_budget,
+            previous_surface_capacities: self.surface_frame.capacity_bytes(),
+            preflight_duration: start.elapsed(),
+        };
+        let mut detail_pass = PreparedPass::prepare(
+            device,
+            renderer_identity,
+            detail_target,
+            detail,
+            camera,
+            detail_budget,
+            self.edge_object_stride,
+            &mut self.layer_detail_frame,
+        )?;
+        detail_pass.preflight_duration += detail_modes_duration;
+        let low = self.submit_prepared(device, queue, low_pass, gpu_timing.as_deref_mut())?;
+        let base = self.submit_prepared(device, queue, native_pass, gpu_timing.as_deref_mut())?;
+        // Keep both allocations warm for the next call, including on an
+        // error growing an upload buffer during the final submission.
+        std::mem::swap(&mut self.surface_frame, &mut self.layer_detail_frame);
+        let detail = self.submit_prepared(device, queue, detail_pass, gpu_timing);
+        std::mem::swap(&mut self.surface_frame, &mut self.layer_detail_frame);
+        Ok(LayeredRenderReport3d {
+            low,
+            base,
+            detail: detail?,
+        })
+    }
+
+    fn submit_prepared(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: PreparedPass<'_>,
+        mut gpu_timing: Option<&mut gpu_timing::GpuTimingCollector>,
+    ) -> Result<Mesh3dRenderReport, Mesh3dRenderError> {
+        let upload_started_at = Instant::now();
+        let PreparedPass {
+            target,
+            scene,
+            camera_uniform,
+            budget,
+            preflight_duration,
+            previous_surface_capacities,
+        } = pass;
+        let previous_instance_bytes =
+            self.instances.capacity() * std::mem::size_of::<MeshInstanceGpu>();
+        let previous_edge_bytes = self.edge_object_bytes.capacity();
+        let previous_frame_gpu_bytes = self.retained_frame_gpu_bytes();
         let surface_frame = &self.surface_frame;
         let visible_count = scene.visible_object_count();
         let edge_object_count = edge_uniform_object_count(scene);
@@ -513,8 +655,8 @@ impl Mesh3dRenderer {
             uploaded_bytes = uploaded_bytes.saturating_add(edge_changes.byte_count());
             upload_calls += 1;
         }
-        let upload = upload_started_at.elapsed();
-        let staging_upload_duration = upload.saturating_sub(preflight_duration);
+        let staging_upload_duration = upload_started_at.elapsed();
+        let upload = preflight_duration.saturating_add(staging_upload_duration);
         let encode_started_at = Instant::now();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("sim-engine retained 3D scene encoder"),

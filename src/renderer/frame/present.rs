@@ -3,16 +3,16 @@ use std::time::Instant;
 
 use super::{
     FrameBinding, FrameBudget, FrameCache, FrameComposer, FrameComposerError, FrameItem,
-    FrameReport, FrameSourceStatistics, FrameStatistics, ReadyItem, ReadySource, cache, encoding,
-    frame_report, preflight_frame_items, prepare_particle_item, prepare_retained_geometry,
-    prepare_streaming_scene, ready_uniform_bytes, resolve_viewport, set_particle_rendered,
-    streaming, validate_frame_budget, with_streaming_batches,
+    FramePayload, FrameReport, FrameSourceStatistics, FrameStatistics, ReadyItem, ReadySource,
+    cache, encoding, frame_report, preflight_frame_items, prepare_particle_item,
+    prepare_retained_geometry, prepare_streaming_scene, ready_uniform_bytes, resolve_viewport,
+    set_particle_rendered, streaming, validate_frame_budget, with_streaming_batches,
 };
 use crate::renderer::{
     COLOR_MAP_LUT_SIZE, CameraUniform, Color, CompositeUniform, GeometryValidationSource,
     GpuTimingSource, HeatmapUniform, ImageUniform, LogicalScreenPosition, LogicalViewportRegion,
     PreparedDrawBatch, RenderStatus, RendererFrameError, RendererPreparationMetrics,
-    RendererSurfaceStatus, TessellationStats, Vec2, Vertex, WgpuRenderer, color_map_lut, image,
+    TessellationStats, Vec2, Vertex, WgpuRenderer, image, initialization::SurfaceAcquisition,
     is_portable_shader_source, scalar_normalization_is_portable,
     scene_estimate_fits_streaming_device, screen_camera,
 };
@@ -33,17 +33,16 @@ pub(super) fn present_frame(
         if target.size() != composer.renderer.size() {
             return Err(FrameComposerError::TargetSizeMismatch);
         }
-        for item in &composer.items {
-            if let FrameItem::Target { target: source, .. } = item
-                && std::sync::Arc::ptr_eq(&source.resource_identity, &target.resource_identity)
-            {
-                return Err(FrameComposerError::DestinationAliasesSource);
-            }
+        // Every target read registers its allocation under this same key,
+        // including convex mappings. No parallel list of readers to maintain.
+        let destination = super::mapped::Texture::Target(target).accounting();
+        if composer.retained_resources.contains(&destination.key) {
+            return Err(FrameComposerError::DestinationAliasesSource);
         }
         composer.planned.texture_bytes = composer
             .planned
             .texture_bytes
-            .checked_add(target.allocation_bytes())
+            .checked_add(destination.texture_bytes)
             .ok_or(FrameComposerError::BudgetExceeded {
                 resource: super::FrameBudgetResource::TextureBytes,
                 limit: composer.budget.max_texture_bytes(),
@@ -64,6 +63,7 @@ pub(super) fn present_frame(
         composer.background,
         composer.budget,
         &mut composer.items,
+        &composer.scalar_luts,
         composer.planned,
         &mut streaming_vertices,
         &mut ready,
@@ -84,11 +84,12 @@ pub(super) fn present_frame(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn present_frame_with_vertices<'frame>(
+fn present_frame_with_vertices<'input: 'frame, 'frame>(
     renderer: &mut WgpuRenderer,
     background: Color,
     budget: FrameBudget,
-    items: &mut Vec<FrameItem<'frame>>,
+    items: &mut Vec<FrameItem<'input>>,
+    scalar_luts: &'frame [super::ScalarLutPlan],
     planned: FrameStatistics,
     streaming_vertices: &mut Vec<Vertex>,
     ready: &mut Vec<ReadyItem<'frame>>,
@@ -127,21 +128,30 @@ fn present_frame_with_vertices<'frame>(
     let mut streaming_proofs = streaming::StreamingSceneProofs::default();
     let mut simulated_color_map_lut = renderer.color_map_cache.as_ref().map(|cache| cache.lut);
 
-    for item in items.drain(..) {
+    // Both lists use the exact same (order, insertion) key. The LUT remains
+    // borrowed until the last binding, without inflating unrelated items.
+    let mut scalar_plans = scalar_luts.iter();
+    for FrameItem {
+        options,
+        insertion,
+        payload: item,
+    } in items.drain(..)
+    {
         let retained = matches!(
             &item,
-            FrameItem::Prepared { .. }
-                | FrameItem::PreparedScreen { .. }
-                | FrameItem::ScreenPrimitives { .. }
-                | FrameItem::Dynamic { .. }
-                | FrameItem::Image { .. }
-                | FrameItem::WorldImage { .. }
-                | FrameItem::ImageBatch { .. }
+            FramePayload::Prepared { .. }
+                | FramePayload::PreparedScreen { .. }
+                | FramePayload::ScreenPrimitives { .. }
+                | FramePayload::Dynamic { .. }
+                | FramePayload::Image { .. }
+                | FramePayload::Mapped { .. }
+                | FramePayload::WorldImage { .. }
+                | FramePayload::ImageBatch { .. }
         );
         let retained_started = Instant::now();
         let validation_before = preparation.geometry_validation;
         match item {
-            FrameItem::ScreenPrimitives { batch, options, .. } => {
+            FramePayload::ScreenPrimitives { batch, .. } => {
                 let viewport = resolve_viewport(renderer, target_viewport, options)?;
                 super::primitives::prepare(
                     batch,
@@ -156,12 +166,7 @@ fn present_frame_with_vertices<'frame>(
                 )?;
                 geometry_reused = true;
             }
-            FrameItem::Scene {
-                scene,
-                camera,
-                options,
-                ..
-            } => {
+            FramePayload::Scene { scene, camera, .. } => {
                 with_streaming_batches(&mut cache.batches, |batches| {
                     prepare_streaming_scene(
                         scene,
@@ -179,7 +184,7 @@ fn present_frame_with_vertices<'frame>(
                 })?;
                 geometry_streamed = true;
             }
-            FrameItem::ScreenScene { scene, options, .. } => {
+            FramePayload::ScreenScene { scene, .. } => {
                 let viewport = resolve_viewport(renderer, target_viewport, options)?;
                 let camera = screen_camera(viewport.viewport)
                     .map_err(|_| RendererFrameError::InvalidGeometryTransform)?;
@@ -212,12 +217,7 @@ fn present_frame_with_vertices<'frame>(
                 })?;
                 geometry_streamed = true;
             }
-            FrameItem::Prepared {
-                scene,
-                camera,
-                options,
-                ..
-            } => {
+            FramePayload::Prepared { scene, camera, .. } => {
                 let viewport = resolve_viewport(renderer, target_viewport, options)?;
                 prepare_retained_geometry(
                     ReadySource::Prepared(&scene.vertex_buffer),
@@ -239,7 +239,7 @@ fn present_frame_with_vertices<'frame>(
                 )?;
                 geometry_reused = true;
             }
-            FrameItem::PreparedScreen { scene, options, .. } => {
+            FramePayload::PreparedScreen { scene, .. } => {
                 let viewport = resolve_viewport(renderer, target_viewport, options)?;
                 let camera = screen_camera(viewport.viewport)
                     .map_err(|_| RendererFrameError::InvalidGeometryTransform)?;
@@ -263,12 +263,7 @@ fn present_frame_with_vertices<'frame>(
                 )?;
                 geometry_reused = true;
             }
-            FrameItem::Dynamic {
-                mesh,
-                camera,
-                options,
-                ..
-            } => {
+            FramePayload::Dynamic { mesh, camera, .. } => {
                 let viewport = resolve_viewport(renderer, target_viewport, options)?;
                 let batch = (!mesh.vertices.is_empty()).then_some(PreparedDrawBatch {
                     vertex_range: 0..mesh.vertices.len() as u32,
@@ -294,12 +289,7 @@ fn present_frame_with_vertices<'frame>(
                 )?;
                 geometry_streamed = true;
             }
-            FrameItem::Particle {
-                field,
-                camera,
-                options,
-                ..
-            } => {
+            FramePayload::Particle { field, camera, .. } => {
                 let viewport = resolve_viewport(renderer, target_viewport, options)?;
                 prepare_particle_item(
                     field,
@@ -311,14 +301,12 @@ fn present_frame_with_vertices<'frame>(
                 )?;
                 geometry_streamed = true;
             }
-            FrameItem::Scalar {
+            FramePayload::Scalar {
                 texture,
-                color_map,
                 minimum,
                 maximum,
                 value_extent,
                 sampling,
-                options,
                 ..
             } => {
                 if !scalar_normalization_is_portable(texture, minimum, value_extent) {
@@ -340,11 +328,15 @@ fn present_frame_with_vertices<'frame>(
                 .in_region(region, target_viewport)
                 .ok_or(RendererFrameError::InvalidGeometryTransform)?;
                 let color_map_bytes = COLOR_MAP_LUT_SIZE as usize * 4;
-                let lut = color_map_lut(color_map);
-                let color_map_upload_bytes = if simulated_color_map_lut == Some(lut) {
+                let plan = scalar_plans
+                    .next()
+                    .filter(|plan| plan.sort_key == (options.order(), insertion))
+                    .ok_or(RendererFrameError::InvalidGeometryTransform)?;
+                let lut = &plan.lut;
+                let color_map_upload_bytes = if simulated_color_map_lut.as_ref() == Some(lut) {
                     0
                 } else {
-                    simulated_color_map_lut = Some(lut);
+                    simulated_color_map_lut = Some(*lut);
                     color_map_bytes
                 };
                 statistics = statistics.adding(FrameStatistics {
@@ -364,18 +356,17 @@ fn present_frame_with_vertices<'frame>(
                 });
                 ready.push(ReadyItem::Scalar {
                     texture,
-                    color_map,
+                    lut,
                     uniform,
                     viewport,
                 });
                 geometry_streamed = true;
             }
-            FrameItem::Image {
+            FramePayload::Image {
                 image,
                 source,
                 tint,
                 sampling,
-                options,
                 ..
             } => {
                 let viewport = resolve_viewport(renderer, target_viewport, options)?;
@@ -387,20 +378,7 @@ fn present_frame_with_vertices<'frame>(
                 let destination = CompositeUniform::in_region(1.0, region, target_viewport)
                     .ok_or(RendererFrameError::InvalidGeometryTransform)?
                     .destination;
-                let image_width = image.width() as f32;
-                let image_height = image.height() as f32;
-                let uv_min_x = (source.x() as f32 + 0.5) / image_width;
-                let uv_min_y = (source.y() as f32 + 0.5) / image_height;
-                let uv_max_x = (source.x() as f32 + source.width() as f32 - 0.5) / image_width;
-                let uv_max_y = (source.y() as f32 + source.height() as f32 - 0.5) / image_height;
-                let uniform = ImageUniform {
-                    destination,
-                    uv_rect: [uv_min_x, uv_min_y, uv_max_x, uv_max_y],
-                    tint: tint.to_array(),
-                    world_clip_x: [0.0; 4],
-                    world_clip_y: [0.0; 4],
-                    world_mode: [0.0; 4],
-                };
+                let uniform = ImageUniform::screen(destination, source, tint);
                 statistics = statistics.adding(FrameStatistics {
                     pass_count: 1,
                     command_count: 1,
@@ -422,7 +400,18 @@ fn present_frame_with_vertices<'frame>(
                     viewport,
                 });
             }
-            FrameItem::WorldImage {
+            FramePayload::Mapped { draw, prepared } => {
+                let (viewport, uniform) =
+                    prepared.ok_or(RendererFrameError::InvalidGeometryTransform)?;
+                statistics = statistics.adding(draw.work());
+                ready.push(ReadyItem::Mapped {
+                    draw,
+                    uniform,
+                    viewport,
+                });
+                geometry_reused = true;
+            }
+            FramePayload::WorldImage {
                 image,
                 source,
                 rectangle,
@@ -430,7 +419,6 @@ fn present_frame_with_vertices<'frame>(
                 camera,
                 tint,
                 sampling,
-                options,
                 ..
             } => {
                 let viewport = resolve_viewport(renderer, target_viewport, options)?;
@@ -466,31 +454,7 @@ fn present_frame_with_vertices<'frame>(
                         return Err(RendererFrameError::InvalidGeometryTransform.into());
                     }
                 }
-                let image_width = image.width() as f32;
-                let image_height = image.height() as f32;
-                let uniform = ImageUniform {
-                    destination: [0.0; 4],
-                    uv_rect: [
-                        (source.x() as f32 + 0.5) / image_width,
-                        (source.y() as f32 + 0.5) / image_height,
-                        (source.x() as f32 + source.width() as f32 - 0.5) / image_width,
-                        (source.y() as f32 + source.height() as f32 - 0.5) / image_height,
-                    ],
-                    tint: tint.to_array(),
-                    world_clip_x: [
-                        clip_corners[0].x,
-                        clip_corners[1].x,
-                        clip_corners[2].x,
-                        clip_corners[3].x,
-                    ],
-                    world_clip_y: [
-                        clip_corners[0].y,
-                        clip_corners[1].y,
-                        clip_corners[2].y,
-                        clip_corners[3].y,
-                    ],
-                    world_mode: [1.0, 0.0, 0.0, 0.0],
-                };
+                let uniform = ImageUniform::world(clip_corners, source, tint);
                 statistics = statistics.adding(FrameStatistics {
                     pass_count: 1,
                     command_count: 1,
@@ -512,13 +476,12 @@ fn present_frame_with_vertices<'frame>(
                     viewport,
                 });
             }
-            FrameItem::ImageBatch {
+            FramePayload::ImageBatch {
                 image,
                 batch,
                 spans,
                 placement,
                 sampling,
-                options,
                 ..
             } => {
                 let viewport = resolve_viewport(renderer, target_viewport, options)?;
@@ -553,35 +516,15 @@ fn present_frame_with_vertices<'frame>(
                 });
                 geometry_reused = true;
             }
-            FrameItem::Target {
+            FramePayload::Target {
                 target,
                 blend_mode,
-                opacity,
-                options,
+                prepared,
                 ..
             } => {
-                let viewport = resolve_viewport(renderer, target_viewport, options)?;
-                let region = LogicalViewportRegion::new(
-                    LogicalScreenPosition::from_vec2(viewport.origin),
-                    viewport.viewport,
-                )
-                .map_err(|_| RendererFrameError::InvalidViewport)?;
-                let uniform = CompositeUniform::in_region(opacity, region, target_viewport)
-                    .ok_or(RendererFrameError::InvalidGeometryTransform)?;
-                statistics = statistics.adding(FrameStatistics {
-                    pass_count: 1,
-                    command_count: 1,
-                    vertex_count: 6,
-                    streaming_vertex_count: 0,
-                    reused_vertex_count: 0,
-                    upload_bytes: std::mem::size_of::<CompositeUniform>(),
-                    streaming_upload_bytes: 0,
-                    texture_bytes: target.allocation_bytes,
-                    retained_cpu_bytes: 0,
-                    retained_buffer_bytes: 0,
-                    draw_calls: 1,
-                    source_counts: FrameSourceStatistics::default(),
-                });
+                let (viewport, uniform) =
+                    prepared.ok_or(RendererFrameError::InvalidGeometryTransform)?;
+                statistics = statistics.adding(super::target_work());
                 ready.push(ReadyItem::Target {
                     target,
                     blend_mode,
@@ -598,6 +541,7 @@ fn present_frame_with_vertices<'frame>(
     }
     preparation.tessellation += streaming_proofs.preparation.tessellation;
     preparation.geometry_validation += streaming_proofs.preparation.geometry_validation;
+    preparation.streaming_geometry_checks += streaming_proofs.preparation.streaming_geometry_checks;
     statistics.texture_bytes = planned.texture_bytes;
     let (particle_cpu_before, particle_cpu_after) =
         ready
@@ -648,13 +592,12 @@ fn present_frame_with_vertices<'frame>(
     let surface_texture = if destination.is_some() {
         None
     } else {
-        Some(match renderer.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            wgpu::CurrentSurfaceTexture::Timeout => {
+        Some(match renderer.acquire_surface()? {
+            SurfaceAcquisition::Acquired(texture) => texture,
+            SurfaceAcquisition::Skipped(status) => {
                 set_particle_rendered(ready, false);
                 return Ok(frame_report(
-                    RenderStatus::Skipped(RendererSurfaceStatus::Timeout),
+                    RenderStatus::Skipped(status),
                     statistics.without_uploads(),
                     tessellation,
                     Duration::ZERO,
@@ -666,45 +609,6 @@ fn present_frame_with_vertices<'frame>(
                     geometry_streamed,
                     tessellation_stats,
                 ));
-            }
-            wgpu::CurrentSurfaceTexture::Occluded => {
-                set_particle_rendered(ready, false);
-                return Ok(frame_report(
-                    RenderStatus::Skipped(RendererSurfaceStatus::Occluded),
-                    statistics.without_uploads(),
-                    tessellation,
-                    Duration::ZERO,
-                    Duration::ZERO,
-                    acquire_started_at.elapsed(),
-                    Duration::ZERO,
-                    frame_started_at.elapsed(),
-                    geometry_reused,
-                    geometry_streamed,
-                    tessellation_stats,
-                ));
-            }
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                let _ = renderer.resize(renderer.config.width, renderer.config.height);
-                set_particle_rendered(ready, false);
-                return Ok(frame_report(
-                    RenderStatus::Skipped(RendererSurfaceStatus::Outdated),
-                    statistics.without_uploads(),
-                    tessellation,
-                    Duration::ZERO,
-                    Duration::ZERO,
-                    acquire_started_at.elapsed(),
-                    Duration::ZERO,
-                    frame_started_at.elapsed(),
-                    geometry_reused,
-                    geometry_streamed,
-                    tessellation_stats,
-                ));
-            }
-            wgpu::CurrentSurfaceTexture::Lost => {
-                return Err(RendererFrameError::Surface(RendererSurfaceStatus::Lost).into());
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                return Err(RendererFrameError::Surface(RendererSurfaceStatus::Validation).into());
             }
         })
     };
@@ -727,6 +631,7 @@ fn present_frame_with_vertices<'frame>(
                 camera_uniform_upload += elapsed;
             }
             ReadyItem::Scalar { .. }
+            | ReadyItem::Mapped { .. }
             | ReadyItem::Image { .. }
             | ReadyItem::ImageBatch { .. }
             | ReadyItem::Target { .. } => {
@@ -747,26 +652,14 @@ fn present_frame_with_vertices<'frame>(
             bytemuck::cast_slice(streaming_vertices),
         );
     }
-    for item in ready.iter() {
+    for item in ready.iter_mut() {
         if let ReadyItem::Particle {
             field,
-            visible_count,
+            pending_statistics,
             ..
         } = item
         {
-            let visible_instances =
-                if field.visible_instances.is_empty() && *visible_count == field.instances.len() {
-                    field.instances.as_slice()
-                } else {
-                    field.visible_instances.as_slice()
-                };
-            if !visible_instances.is_empty() {
-                renderer.queue.write_buffer(
-                    &field.instance_buffer,
-                    0,
-                    bytemuck::cast_slice(visible_instances),
-                );
-            }
+            pending_statistics.uploaded_instance_bytes = field.upload_selection(&renderer.queue);
         }
     }
     let mut upload = upload_started_at.elapsed() + binding_upload;

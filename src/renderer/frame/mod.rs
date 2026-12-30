@@ -9,19 +9,16 @@ use std::time::Instant;
 #[cfg(test)]
 use super::ImageSprite2d;
 use super::{
-    BlendMode, COLOR_MAP_LUT_SIZE, Camera2d, CameraUniform, Color, ColorMap, CompositeUniform,
-    DynamicMesh2d, GeometryExtents, GeometryValidationCache, GeometryValidationSource, GpuTimingId,
+    BlendMode, COLOR_MAP_LUT_SIZE, Camera2d, CameraUniform, Color, CompositeUniform, DynamicMesh2d,
+    GeometryExtents, GeometryValidationCache, GeometryValidationSource, GpuTimingId,
     HeatmapUniform, Image2d, ImageBatch2d, ImageBatchPlacement, ImageSampling, ImageTexelRect,
     ImageUniform, LogicalScreenPosition, LogicalViewport, LogicalViewportRegion, ParticleField2d,
-    ParticleGpu, ParticleStatistics, PreparedDrawBatch, PreparedScene, PreparedScreenScene, Rect,
-    RenderStatus, RenderTarget2d, RendererFrameError, RendererFrameMetrics, ScalarFieldSampling,
+    ParticleStatistics, PreparedDrawBatch, PreparedScene, PreparedScreenScene, Rect, RenderStatus,
+    RenderTarget2d, RendererFrameError, RendererFrameMetrics, ScalarFieldSampling,
     ScalarFieldTexture, Scene, ScissorRect, ScreenClipRect, ScreenScene, TessellationStats, Vec2,
-    Vertex, WgpuRenderer, geometry_is_safe_for, geometry_is_safe_for_cached, image,
-    is_portable_shader_source, logical_viewport_scissor, offset_scissor,
-    particle_statistics_with_budget, particle_visible_index_is_selected, render_report,
-    scalar_normalization_is_portable, scene_estimate_fits_streaming_device, screen_camera,
-    screen_clip_to_scissor, tessellate_scene, uniformly_sampled_index,
-    validate_particle_staging_capacity,
+    Vertex, WgpuRenderer, geometry_is_safe_for_cached, image, is_portable_shader_source,
+    logical_viewport_scissor, render_report, scalar_normalization_is_portable,
+    scene_estimate_fits_streaming_device, screen_camera,
 };
 
 mod cache;
@@ -34,6 +31,7 @@ pub(super) use encoding::encode_glyph_batch_for_test;
 pub(super) use encoding::encode_screen_primitives;
 #[cfg(test)]
 pub(super) use encoding::encode_screen_primitives_for_test;
+mod mapped;
 mod present;
 mod primitives;
 mod streaming;
@@ -170,6 +168,10 @@ impl FramePassOptions {
     }
 
     /// Intersects all source-local clips with an additional item-local clip.
+    ///
+    /// Empty intersections skip the draw. The intersection is computed in
+    /// logical pixels before adding the viewport origin and rounding the
+    /// absolute bounds outward to whole physical pixels.
     pub const fn with_clip(mut self, clip: ScreenClipRect) -> Self {
         self.clip = Some(clip);
         self
@@ -644,6 +646,29 @@ impl Drop for FrameComposer<'_> {
     }
 }
 
+// Keys are frame-local. Resource borrows outlive registration and submission.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum ResourceClass {
+    Scene,
+    ScreenScene,
+    PreparedBuffer,
+    DynamicBuffer,
+    ParticleBuffer,
+    ScalarTexture,
+    Image,
+    ImageBatch,
+    GlyphAtlas,
+    GlyphRun,
+    RenderTarget,
+    PreparedVertices,
+    PreparedBatches,
+    ColorMap,
+    GlyphBatch,
+    ScreenPrimitives,
+    PrimitiveBuffer,
+    MappedGeometry,
+}
+
 struct ScalarLutPlan {
     sort_key: (i32, usize),
     lut: [u8; COLOR_MAP_LUT_SIZE as usize * 4],
@@ -652,7 +677,7 @@ struct ScalarLutPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RetainedResourceKey {
     address: usize,
-    class: u8,
+    class: ResourceClass,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -679,14 +704,14 @@ impl RetainedResourceAccounting {
     }
 }
 
-fn retained_key<T>(resource: &T, class: u8) -> RetainedResourceKey {
+fn retained_key<T>(resource: &T, class: ResourceClass) -> RetainedResourceKey {
     RetainedResourceKey {
         address: std::ptr::from_ref(resource).cast::<()>() as usize,
         class,
     }
 }
 
-fn retained_arc_key<T>(resource: &Arc<T>, class: u8) -> RetainedResourceKey {
+fn retained_arc_key<T>(resource: &Arc<T>, class: ResourceClass) -> RetainedResourceKey {
     RetainedResourceKey {
         address: Arc::as_ptr(resource).cast::<()>() as usize,
         class,
@@ -744,63 +769,68 @@ fn scalar_lut_counts_with_inserted(
     (upload_count, allocation_count)
 }
 
-enum FrameItem<'frame> {
+fn target_work() -> FrameStatistics {
+    FrameStatistics {
+        pass_count: 1,
+        command_count: 1,
+        vertex_count: 6,
+        upload_bytes: size_of::<CompositeUniform>(),
+        draw_calls: 1,
+        source_counts: FrameSourceStatistics::single(FrameSourceKind::RenderTarget),
+        ..Default::default()
+    }
+}
+
+struct FrameItem<'frame> {
+    options: FramePassOptions,
+    insertion: usize,
+    payload: FramePayload<'frame>,
+}
+
+impl FrameItem<'_> {
+    fn sort_key(&self) -> (i32, usize) {
+        (self.options.order(), self.insertion)
+    }
+}
+
+enum FramePayload<'frame> {
     Scene {
         scene: &'frame Scene,
         camera: Camera2d,
-        options: FramePassOptions,
-        insertion: usize,
     },
     ScreenScene {
         scene: &'frame ScreenScene,
-        options: FramePassOptions,
-        insertion: usize,
     },
     Prepared {
         scene: &'frame PreparedScene,
         camera: Camera2d,
-        options: FramePassOptions,
-        insertion: usize,
     },
     PreparedScreen {
         scene: &'frame PreparedScreenScene,
-        options: FramePassOptions,
-        insertion: usize,
     },
     ScreenPrimitives {
         batch: &'frame super::ScreenPrimitiveBatch2d,
-        options: FramePassOptions,
-        insertion: usize,
     },
     Dynamic {
         mesh: &'frame DynamicMesh2d,
         camera: Camera2d,
-        options: FramePassOptions,
-        insertion: usize,
     },
     Particle {
         field: &'frame mut ParticleField2d,
         camera: Camera2d,
-        options: FramePassOptions,
-        insertion: usize,
     },
     Scalar {
         texture: &'frame ScalarFieldTexture,
-        color_map: &'frame ColorMap,
         minimum: f32,
         maximum: f32,
         value_extent: f32,
         sampling: ScalarFieldSampling,
-        options: FramePassOptions,
-        insertion: usize,
     },
     Image {
         image: &'frame Image2d,
         source: ImageTexelRect,
         tint: Color,
         sampling: ImageSampling,
-        options: FramePassOptions,
-        insertion: usize,
     },
     WorldImage {
         image: &'frame Image2d,
@@ -810,8 +840,6 @@ enum FrameItem<'frame> {
         camera: Camera2d,
         tint: Color,
         sampling: ImageSampling,
-        options: FramePassOptions,
-        insertion: usize,
     },
     ImageBatch {
         image: &'frame Image2d,
@@ -819,59 +847,17 @@ enum FrameItem<'frame> {
         spans: Option<&'frame [GlyphBatchSpan]>,
         placement: ImageBatchPlacement,
         sampling: ImageSampling,
-        options: FramePassOptions,
-        insertion: usize,
+    },
+    Mapped {
+        draw: mapped::Draw<'frame>,
+        prepared: Option<(ResolvedViewport, mapped::Uniform)>,
     },
     Target {
         target: &'frame RenderTarget2d,
         blend_mode: BlendMode,
         opacity: f32,
-        options: FramePassOptions,
-        insertion: usize,
+        prepared: Option<(ResolvedViewport, CompositeUniform)>,
     },
-}
-
-impl FrameItem<'_> {
-    fn sort_key(&self) -> (i32, usize) {
-        match self {
-            Self::Scene {
-                options, insertion, ..
-            }
-            | Self::ScreenScene {
-                options, insertion, ..
-            }
-            | Self::Prepared {
-                options, insertion, ..
-            }
-            | Self::PreparedScreen {
-                options, insertion, ..
-            }
-            | Self::ScreenPrimitives {
-                options, insertion, ..
-            }
-            | Self::Dynamic {
-                options, insertion, ..
-            }
-            | Self::Particle {
-                options, insertion, ..
-            }
-            | Self::Scalar {
-                options, insertion, ..
-            }
-            | Self::Image {
-                options, insertion, ..
-            }
-            | Self::WorldImage {
-                options, insertion, ..
-            }
-            | Self::ImageBatch {
-                options, insertion, ..
-            }
-            | Self::Target {
-                options, insertion, ..
-            } => (options.order(), *insertion),
-        }
-    }
 }
 
 impl WgpuRenderer {
@@ -909,9 +895,34 @@ impl WgpuRenderer {
 struct ResolvedViewport {
     viewport: LogicalViewport,
     origin: Vec2,
-    scissor: ScissorRect,
-    item_clip: Option<ScissorRect>,
-    item_clipped_out: bool,
+    // Cache the viewport and item scissor for draws without a source clip.
+    scissor: Option<ScissorRect>,
+    // Keep the logical bounds for source clips. Two disjoint logical clips
+    // can both round outwards to include the same physical pixel.
+    item_clip: Option<ScreenClipRect>,
+}
+
+impl ResolvedViewport {
+    fn new(
+        viewport: LogicalViewport,
+        origin: Vec2,
+        item_clip: Option<ScreenClipRect>,
+        scale: f32,
+        width: u32,
+        height: u32,
+    ) -> Option<Self> {
+        let bounds = logical_viewport_scissor(origin, viewport, scale, width, height)?;
+        let scissor = match item_clip {
+            Some(clip) => bounds.clipped(origin, viewport, scale, clip),
+            None => Some(bounds),
+        };
+        Some(Self {
+            viewport,
+            origin,
+            scissor,
+            item_clip,
+        })
+    }
 }
 
 enum ReadySource<'frame> {
@@ -941,7 +952,7 @@ enum ReadyItem<'frame> {
     },
     Scalar {
         texture: &'frame ScalarFieldTexture,
-        color_map: &'frame ColorMap,
+        lut: &'frame [u8; COLOR_MAP_LUT_SIZE as usize * 4],
         uniform: HeatmapUniform,
         viewport: ResolvedViewport,
     },
@@ -957,6 +968,11 @@ enum ReadyItem<'frame> {
         spans: Option<&'frame [GlyphBatchSpan]>,
         sampling: ImageSampling,
         uniform: ImageUniform,
+        viewport: ResolvedViewport,
+    },
+    Mapped {
+        draw: mapped::Draw<'frame>,
+        uniform: mapped::Uniform,
         viewport: ResolvedViewport,
     },
     Target {
@@ -976,19 +992,25 @@ struct FrameBinding {
 fn preflight_frame_items(
     renderer: &WgpuRenderer,
     target_viewport: LogicalViewport,
-    items: &[FrameItem<'_>],
+    items: &mut [FrameItem<'_>],
     preparation: &mut RendererPreparationMetrics,
 ) -> Result<(), FrameComposerError> {
-    for item in items {
+    for FrameItem {
+        options,
+        payload: item,
+        ..
+    } in items
+    {
         let retained_image = matches!(
             item,
-            FrameItem::Image { .. } | FrameItem::WorldImage { .. } | FrameItem::ImageBatch { .. }
+            FramePayload::Mapped { .. }
+                | FramePayload::Image { .. }
+                | FramePayload::WorldImage { .. }
+                | FramePayload::ImageBatch { .. }
         );
         let retained_started = Instant::now();
         match item {
-            FrameItem::Scene {
-                camera, options, ..
-            } => {
+            FramePayload::Scene { camera, .. } => {
                 let viewport = resolve_viewport(renderer, target_viewport, *options)?;
                 CameraUniform::new_in_region(
                     *camera,
@@ -998,7 +1020,7 @@ fn preflight_frame_items(
                 )
                 .ok_or(RendererFrameError::InvalidGeometryTransform)?;
             }
-            FrameItem::ScreenScene { options, .. } => {
+            FramePayload::ScreenScene { .. } => {
                 let viewport = resolve_viewport(renderer, target_viewport, *options)?;
                 let camera = screen_camera(viewport.viewport)
                     .map_err(|_| RendererFrameError::InvalidGeometryTransform)?;
@@ -1010,7 +1032,7 @@ fn preflight_frame_items(
                 )
                 .ok_or(RendererFrameError::InvalidGeometryTransform)?;
             }
-            FrameItem::ScreenPrimitives { batch, options, .. } => {
+            FramePayload::ScreenPrimitives { batch, .. } => {
                 let viewport = resolve_viewport(renderer, target_viewport, *options)?;
                 primitives::validate(
                     batch,
@@ -1020,12 +1042,7 @@ fn preflight_frame_items(
                     preparation,
                 )?;
             }
-            FrameItem::Prepared {
-                scene,
-                camera,
-                options,
-                ..
-            } => {
+            FramePayload::Prepared { scene, camera, .. } => {
                 let viewport = resolve_viewport(renderer, target_viewport, *options)?;
                 let uniform = CameraUniform::new_in_region(
                     *camera,
@@ -1046,7 +1063,7 @@ fn preflight_frame_items(
                     return Err(RendererFrameError::InvalidGeometryTransform.into());
                 }
             }
-            FrameItem::PreparedScreen { scene, options, .. } => {
+            FramePayload::PreparedScreen { scene, .. } => {
                 let viewport = resolve_viewport(renderer, target_viewport, *options)?;
                 let camera = screen_camera(viewport.viewport)
                     .map_err(|_| RendererFrameError::InvalidGeometryTransform)?;
@@ -1069,12 +1086,7 @@ fn preflight_frame_items(
                     return Err(RendererFrameError::InvalidGeometryTransform.into());
                 }
             }
-            FrameItem::Dynamic {
-                mesh,
-                camera,
-                options,
-                ..
-            } => {
+            FramePayload::Dynamic { mesh, camera, .. } => {
                 let viewport = resolve_viewport(renderer, target_viewport, *options)?;
                 let uniform = CameraUniform::new_in_region(
                     *camera,
@@ -1095,9 +1107,7 @@ fn preflight_frame_items(
                     return Err(RendererFrameError::InvalidGeometryTransform.into());
                 }
             }
-            FrameItem::Particle {
-                camera, options, ..
-            } => {
+            FramePayload::Particle { camera, .. } => {
                 let viewport = resolve_viewport(renderer, target_viewport, *options)?;
                 CameraUniform::new(*camera, viewport.viewport)
                     .ok_or(RendererFrameError::InvalidGeometryTransform)?;
@@ -1109,13 +1119,12 @@ fn preflight_frame_items(
                 )
                 .ok_or(RendererFrameError::InvalidGeometryTransform)?;
             }
-            FrameItem::Scalar {
+            FramePayload::Scalar {
                 texture,
                 minimum,
                 maximum,
                 value_extent,
                 sampling,
-                options,
                 ..
             } => {
                 if !scalar_normalization_is_portable(texture, *minimum, *value_extent) {
@@ -1140,7 +1149,11 @@ fn preflight_frame_items(
                 .in_region(region, target_viewport)
                 .ok_or(RendererFrameError::InvalidGeometryTransform)?;
             }
-            FrameItem::Image { options, .. } => {
+            FramePayload::Mapped { draw, prepared } => {
+                let viewport = resolve_viewport(renderer, target_viewport, *options)?;
+                *prepared = Some((viewport, draw.validate(viewport, target_viewport)?));
+            }
+            FramePayload::Image { .. } => {
                 let viewport = resolve_viewport(renderer, target_viewport, *options)?;
                 let region = LogicalViewportRegion::new(
                     LogicalScreenPosition::from_vec2(viewport.origin),
@@ -1150,8 +1163,8 @@ fn preflight_frame_items(
                 CompositeUniform::in_region(1.0, region, target_viewport)
                     .ok_or(RendererFrameError::InvalidGeometryTransform)?;
             }
-            FrameItem::Target {
-                opacity, options, ..
+            FramePayload::Target {
+                opacity, prepared, ..
             } => {
                 let viewport = resolve_viewport(renderer, target_viewport, *options)?;
                 let region = LogicalViewportRegion::new(
@@ -1159,14 +1172,14 @@ fn preflight_frame_items(
                     viewport.viewport,
                 )
                 .map_err(|_| RendererFrameError::InvalidViewport)?;
-                CompositeUniform::in_region(*opacity, region, target_viewport)
+                let uniform = CompositeUniform::in_region(*opacity, region, target_viewport)
                     .ok_or(RendererFrameError::InvalidGeometryTransform)?;
+                *prepared = Some((viewport, uniform));
             }
-            FrameItem::WorldImage {
+            FramePayload::WorldImage {
                 rectangle,
                 depth,
                 camera,
-                options,
                 ..
             } => {
                 let viewport = resolve_viewport(renderer, target_viewport, *options)?;
@@ -1201,11 +1214,8 @@ fn preflight_frame_items(
                     }
                 }
             }
-            FrameItem::ImageBatch {
-                batch,
-                options,
-                placement,
-                ..
+            FramePayload::ImageBatch {
+                batch, placement, ..
             } => {
                 let viewport = resolve_viewport(renderer, target_viewport, *options)?;
                 let uniform = image::batch_uniform(target_viewport, viewport.origin, *placement)?;
@@ -1244,7 +1254,7 @@ fn set_particle_rendered(items: &mut [ReadyItem<'_>], presented: bool) {
         } = item
         {
             field.statistics = ParticleStatistics {
-                rendered: if presented && !viewport.item_clipped_out {
+                rendered: if presented && viewport.scissor.is_some() {
                     *visible_count
                 } else {
                     0
@@ -1270,94 +1280,21 @@ fn prepare_particle_item<'frame>(
     let target_uniform =
         CameraUniform::new_in_region(camera, viewport.viewport, viewport.origin, target_viewport)
             .ok_or(RendererFrameError::InvalidGeometryTransform)?;
-    let instance_count = field.instances.len();
-    let visibility_checked = instance_count.min(field.budget.max_visibility_checks_per_frame);
-
-    let (visible_count, selected_count) = if visibility_checked < instance_count {
-        field.visible_instances.clear();
-        validate_particle_staging_capacity(&field.visible_instances, visibility_checked)?;
-        for candidate_index in 0..visibility_checked {
-            let source_index =
-                uniformly_sampled_index(candidate_index, instance_count, visibility_checked);
-            let instance = field.instances[source_index];
-            if !instance.is_safe_for(target_uniform, target_viewport) {
-                return Err(RendererFrameError::InvalidGeometryTransform.into());
-            }
-            let Some(intersects) =
-                instance.validated_viewport_intersection(local_uniform, viewport.viewport)
-            else {
-                return Err(RendererFrameError::InvalidGeometryTransform.into());
-            };
-            if intersects {
-                field.visible_instances.push(instance);
-            }
-        }
-        let visible_count = field.visible_instances.len();
-        let selected_count = visible_count.min(field.budget.instance_limit());
-        if selected_count < visible_count {
-            let mut visible_index = 0;
-            field.visible_instances.retain(|_| {
-                let selected = particle_visible_index_is_selected(
-                    visible_index,
-                    visible_count,
-                    selected_count,
-                );
-                visible_index += 1;
-                selected
-            });
-        }
-        (visible_count, selected_count)
-    } else {
-        let visible_count = visible_particle_count_for_frame(
-            &field.instances,
-            local_uniform,
-            target_uniform,
-            viewport.viewport,
-            target_viewport,
-        )?;
-        let selected_count = visible_count.min(field.budget.instance_limit());
-        if selected_count == field.instances.len() {
-            field.visible_instances.clear();
-        } else {
-            field.visible_instances.clear();
-            validate_particle_staging_capacity(&field.visible_instances, selected_count)?;
-            let mut visible_index = 0;
-            for instance in field.instances.iter().copied() {
-                if !instance.intersects_viewport(local_uniform, viewport.viewport) {
-                    continue;
-                }
-                let selected_index = field.visible_instances.len();
-                if selected_index < selected_count
-                    && particle_visible_index_is_selected(
-                        visible_index,
-                        visible_count,
-                        selected_count,
-                    )
-                {
-                    field.visible_instances.push(instance);
-                }
-                visible_index += 1;
-            }
-        }
-        (visible_count, selected_count)
-    };
-    let pending_statistics = particle_statistics_with_budget(
-        instance_count,
-        visibility_checked,
-        visible_count,
-        selected_count,
-        0,
-    );
+    let prepared = field.prepare_selection(
+        local_uniform,
+        viewport.viewport,
+        Some((target_uniform, target_viewport)),
+    )?;
+    let selected_count = prepared.visible_count;
+    let upload_bytes = field.pending_particle_bytes();
     *statistics = statistics.adding(FrameStatistics {
         pass_count: 1,
-        command_count: usize::from(instance_count > 0),
+        command_count: usize::from(!field.instances.is_empty()),
         vertex_count: selected_count.saturating_mul(6),
         streaming_vertex_count: selected_count.saturating_mul(6),
         reused_vertex_count: 0,
-        upload_bytes: selected_count
-            .saturating_mul(std::mem::size_of::<ParticleGpu>())
-            .saturating_add(std::mem::size_of::<CameraUniform>()),
-        streaming_upload_bytes: selected_count.saturating_mul(std::mem::size_of::<ParticleGpu>()),
+        upload_bytes: upload_bytes.saturating_add(std::mem::size_of::<CameraUniform>()),
+        streaming_upload_bytes: upload_bytes,
         texture_bytes: 0,
         retained_cpu_bytes: 0,
         retained_buffer_bytes: 0,
@@ -1367,33 +1304,12 @@ fn prepare_particle_item<'frame>(
     ready.push(ReadyItem::Particle {
         field,
         visible_count: selected_count,
-        pending_statistics,
+        pending_statistics: prepared.statistics,
         initial_cpu_allocation_bytes,
-        camera_uniform: target_uniform,
+        camera_uniform: prepared.camera_uniform,
         viewport,
     });
     Ok(())
-}
-
-fn visible_particle_count_for_frame(
-    instances: &[ParticleGpu],
-    local_camera: CameraUniform,
-    target_camera: CameraUniform,
-    viewport: LogicalViewport,
-    target_viewport: LogicalViewport,
-) -> Result<usize, RendererFrameError> {
-    let mut visible = 0;
-    for instance in instances {
-        let Some(intersects) = instance.validated_viewport_intersection(local_camera, viewport)
-        else {
-            return Err(RendererFrameError::InvalidGeometryTransform);
-        };
-        if !instance.is_safe_for(target_camera, target_viewport) {
-            return Err(RendererFrameError::InvalidGeometryTransform);
-        }
-        visible += usize::from(intersects);
-    }
-    Ok(visible)
 }
 
 // Keep grown scratch reachable on every structured failure, both for reuse
@@ -1462,22 +1378,14 @@ fn prepare_streaming_scene_resolved<'frame>(
     preparation: &mut RendererPreparationMetrics,
 ) -> Result<(), FrameComposerError> {
     let vertex_start = streaming_vertices.len();
-    let tessellation_started = Instant::now();
-    let stats =
-        tessellate_scene(scene, streaming_vertices, batches).map_err(RendererFrameError::from)?;
-    preparation.tessellation += tessellation_started.elapsed();
-    let validation_started = Instant::now();
-    let vertices = &streaming_vertices[vertex_start..];
-    let extents = GeometryExtents::from_vertices(vertices);
-    if !geometry_is_safe_for(
-        extents,
-        GeometryValidationSource::Tessellated(vertices),
+    let stats = super::scenes::tessellate_and_validate(
+        scene,
         camera_uniform,
-    ) {
-        streaming_vertices.truncate(vertex_start);
-        return Err(RendererFrameError::InvalidGeometryTransform.into());
-    }
-    preparation.geometry_validation += validation_started.elapsed();
+        streaming_vertices,
+        batches,
+        preparation,
+    )?;
+    let vertices = &streaming_vertices[vertex_start..];
     *statistics = statistics.adding(FrameStatistics {
         pass_count: 1,
         command_count: scene.command_count(),
@@ -1590,29 +1498,15 @@ fn resolve_viewport(
     {
         return Err(RendererFrameError::InvalidViewport.into());
     }
-    let scissor = logical_viewport_scissor(
-        origin,
+    ResolvedViewport::new(
         viewport,
+        origin,
+        options.clip(),
         renderer.scale_factor as f32,
         renderer.config.width,
         renderer.config.height,
     )
-    .ok_or(RendererFrameError::InvalidViewport)?;
-    let (item_clip, item_clipped_out) = match options.clip() {
-        Some(clip) => {
-            let resolved = screen_clip_to_scissor(clip, viewport, renderer.scale_factor as f32)
-                .and_then(|clip| offset_scissor(clip, scissor));
-            (resolved, resolved.is_none())
-        }
-        None => (None, false),
-    };
-    Ok(ResolvedViewport {
-        viewport,
-        origin,
-        scissor,
-        item_clip,
-        item_clipped_out,
-    })
+    .ok_or_else(|| RendererFrameError::InvalidViewport.into())
 }
 
 fn create_frame_binding(renderer: &mut WgpuRenderer, item: &ReadyItem<'_>) -> FrameBinding {
@@ -1623,11 +1517,11 @@ fn create_frame_binding(renderer: &mut WgpuRenderer, item: &ReadyItem<'_>) -> Fr
         }
         ReadyItem::Scalar {
             texture,
-            color_map,
+            lut,
             uniform,
             ..
         } => {
-            let color_map_view = renderer.color_map_view(color_map);
+            let color_map_view = renderer.color_map_lut_view(lut);
             let scalar_view = texture
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
@@ -1675,42 +1569,18 @@ fn create_frame_binding(renderer: &mut WgpuRenderer, item: &ReadyItem<'_>) -> Fr
             sampling,
             uniform,
             ..
-        } => {
-            let bytes = bytemuck::bytes_of(uniform);
-            let buffer = renderer.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("sim-engine frame image uniform"),
-                size: bytes.len() as wgpu::BufferAddress,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            renderer.queue.write_buffer(&buffer, 0, bytes);
-            let bind_group = renderer
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("sim-engine frame image bind group"),
-                    layout: &renderer.image_renderer.bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&image.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(
-                                renderer.image_renderer.sampler(*sampling),
-                            ),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: buffer.as_entire_binding(),
-                        },
-                    ],
-                });
-            FrameBinding {
-                _buffer: buffer,
-                bind_group,
-            }
-        }
+        } => create_image_binding(
+            renderer,
+            &image.view,
+            *sampling,
+            bytemuck::bytes_of(uniform),
+        ),
+        ReadyItem::Mapped { draw, uniform, .. } => create_image_binding(
+            renderer,
+            draw.texture.view(),
+            draw.sampling,
+            bytemuck::bytes_of(uniform),
+        ),
         ReadyItem::Target {
             target, uniform, ..
         } => {
@@ -1746,11 +1616,52 @@ fn create_frame_binding(renderer: &mut WgpuRenderer, item: &ReadyItem<'_>) -> Fr
     }
 }
 
+fn create_image_binding(
+    renderer: &WgpuRenderer,
+    view: &wgpu::TextureView,
+    sampling: ImageSampling,
+    bytes: &[u8],
+) -> FrameBinding {
+    let buffer = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sim-engine frame image uniform"),
+        size: bytes.len() as wgpu::BufferAddress,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    renderer.queue.write_buffer(&buffer, 0, bytes);
+    let bind_group = renderer
+        .device
+        .create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sim-engine frame image bind group"),
+            layout: &renderer.image_renderer.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(
+                        renderer.image_renderer.sampler(sampling),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: buffer.as_entire_binding(),
+                },
+            ],
+        });
+    FrameBinding {
+        _buffer: buffer,
+        bind_group,
+    }
+}
+
 fn ready_uniform_bytes(item: &ReadyItem<'_>) -> usize {
     match item {
         ReadyItem::Geometry(_) | ReadyItem::Particle { .. } => std::mem::size_of::<CameraUniform>(),
         ReadyItem::Scalar { .. } => std::mem::size_of::<HeatmapUniform>(),
-        ReadyItem::Image { .. } | ReadyItem::ImageBatch { .. } => {
+        ReadyItem::Mapped { .. } | ReadyItem::Image { .. } | ReadyItem::ImageBatch { .. } => {
             std::mem::size_of::<ImageUniform>()
         }
         ReadyItem::Target { .. } => std::mem::size_of::<CompositeUniform>(),
@@ -1788,37 +1699,15 @@ fn effective_scissor(
     source_clip: Option<ScreenClipRect>,
     scale_factor: f32,
 ) -> Option<ScissorRect> {
-    if viewport.item_clipped_out {
-        return None;
-    }
-    let source = match source_clip {
-        Some(clip) => screen_clip_to_scissor(clip, viewport.viewport, scale_factor)
-            .and_then(|clip| offset_scissor(clip, viewport.scissor))?,
-        None => viewport.scissor,
+    let bounds = viewport.scissor?;
+    let Some(source_clip) = source_clip else {
+        return Some(bounds);
     };
-    match viewport.item_clip {
-        Some(item) => intersect_scissors(source, item),
-        None => Some(source),
-    }
-}
-
-fn intersect_scissors(first: ScissorRect, second: ScissorRect) -> Option<ScissorRect> {
-    let x = first.x.max(second.x);
-    let y = first.y.max(second.y);
-    let max_x = first
-        .x
-        .saturating_add(first.width)
-        .min(second.x.saturating_add(second.width));
-    let max_y = first
-        .y
-        .saturating_add(first.height)
-        .min(second.y.saturating_add(second.height));
-    (max_x > x && max_y > y).then_some(ScissorRect {
-        x,
-        y,
-        width: max_x - x,
-        height: max_y - y,
-    })
+    let clip = match viewport.item_clip {
+        Some(item) => source_clip.intersection(item).ok()?,
+        None => source_clip,
+    };
+    bounds.clipped(viewport.origin, viewport.viewport, scale_factor, clip)
 }
 
 fn validate_frame_budget(

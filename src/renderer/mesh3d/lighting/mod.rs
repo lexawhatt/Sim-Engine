@@ -1,9 +1,8 @@
 //! Shared surface-environment uniforms and source-attributed attribute proofs.
 
 use super::{
-    Camera3d, Cow, Mesh3d, Mesh3dInstance, Mesh3dObjectError, Mesh3dRenderError,
-    Mesh3dSurfaceError, Object3dId, Scene3d, ShaderValueRange, SurfaceLighting3d, Transform3d,
-    Vec3, shader_dot_range, validation,
+    Camera3d, Cow, Mesh3d, Mesh3dInstance, Mesh3dRenderError, Mesh3dSurfaceError, Scene3d,
+    ShaderValueRange, SurfaceLighting3d, Transform3d, Vec3, shader_dot_range, validation,
 };
 
 #[cfg(test)]
@@ -113,7 +112,7 @@ impl SurfaceTransport {
         };
         if lit {
             result.normal_rows = normal_rows(instance.transform)
-                .map_err(|reason| vertex_error(instance.id, 0, reason))?;
+                .map_err(|reason| vertex_error(instance, 0, reason))?;
         }
         if style.fog_enabled() && environment.fog_density[0] > 0.0 {
             result.depth_row = Some(environment.depth_row);
@@ -127,7 +126,7 @@ impl SurfaceTransport {
         model: [[f32; 4]; 3],
     ) -> Result<(), Mesh3dRenderError> {
         self.validate_mesh(instance.mesh.source(), model)
-            .map_err(|(index, reason)| vertex_error(instance.id, index, reason))
+            .map_err(|(index, reason)| vertex_error(instance, index, reason))
     }
 
     fn validate_mesh(
@@ -244,16 +243,13 @@ impl SurfaceTransport {
 }
 
 fn vertex_error(
-    object_id: Object3dId,
+    instance: &Mesh3dInstance,
     vertex_index: usize,
     reason: Mesh3dSurfaceError,
 ) -> Mesh3dRenderError {
     Mesh3dRenderError::ObjectFailure {
-        object_id,
-        reason: Mesh3dObjectError::Vertex {
-            vertex_index,
-            reason,
-        },
+        object_id: instance.id,
+        reason: validation::source_point_error(instance.mesh.source(), vertex_index, reason),
     }
 }
 

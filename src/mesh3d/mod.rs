@@ -127,6 +127,10 @@ pub struct Mesh3d {
 
 impl Mesh3d {
     /// Builds a surface mesh without explicit display edges.
+    ///
+    /// Repeated or collinear vertices give [`Mesh3dError::DegenerateTriangle`].
+    /// The zero-area test is independent of index order and uses the supplied
+    /// `f32` coordinates. GPU transform and projection checks run separately.
     pub fn new(vertices: Vec<Vec3>, triangle_indices: Vec<u32>) -> Result<Self, Mesh3dError> {
         Self::with_display_edges(vertices, triangle_indices, Vec::new())
     }
@@ -547,22 +551,49 @@ fn validate_index(index: u32, vertex_count: usize) -> Result<(), Mesh3dError> {
 }
 
 fn triangle_is_degenerate(first: Vec3, second: Vec3, third: Vec3) -> bool {
-    let ab = (
-        second.x() as f64 - first.x() as f64,
-        second.y() as f64 - first.y() as f64,
-        second.z() as f64 - first.z() as f64,
-    );
-    let ac = (
-        third.x() as f64 - first.x() as f64,
-        third.y() as f64 - first.y() as f64,
-        third.z() as f64 - first.z() as f64,
-    );
-    let cross = (
-        ab.1 * ac.2 - ab.2 * ac.1,
-        ab.2 * ac.0 - ab.0 * ac.2,
-        ab.0 * ac.1 - ab.1 * ac.0,
-    );
-    cross.0 == 0.0 && cross.1 == 0.0 && cross.2 == 0.0
+    let x = [first.x(), second.x(), third.x()].map(f64::from);
+    let y = [first.y(), second.y(), third.y()].map(f64::from);
+    let z = [first.z(), second.z(), third.z()].map(f64::from);
+    projected_area_is_zero(x, y) && projected_area_is_zero(y, z) && projected_area_is_zero(z, x)
+}
+
+// A rounded subtraction from a distant vertex can erase an entire short
+// edge. Accept an unambiguous determinant immediately. Near cancellation,
+// sum six *original* coordinate products, each exact for f32 inputs in f64.
+fn projected_area_is_zero([ax, bx, cx]: [f64; 3], [ay, by, cy]: [f64; 3]) -> bool {
+    if (ax == bx && ax == cx) || (ay == by && ay == cy) {
+        return true;
+    }
+    let left = (bx - ax) * (cy - ay);
+    let right = (by - ay) * (cx - ax);
+    if (left - right).abs() > 8.0 * f64::EPSILON * (left.abs() + right.abs()) {
+        return false;
+    }
+
+    // Grow a nonoverlapping expansion with error-free TwoSum. Neither
+    // overflow nor underflow is possible across the f32 product range.
+    let mut expansion = [0.0; 6];
+    let mut length = 0;
+    for mut sum in [ax * by, bx * cy, cx * ay, -ay * bx, -by * cx, -cy * ax] {
+        let mut next = 0;
+        for index in 0..length {
+            let term = expansion[index];
+            let combined = sum + term;
+            let rounded_term = combined - sum;
+            let error = (sum - (combined - rounded_term)) + (term - rounded_term);
+            if error != 0.0 {
+                expansion[next] = error;
+                next += 1;
+            }
+            sum = combined;
+        }
+        if sum != 0.0 {
+            expansion[next] = sum;
+            next += 1;
+        }
+        length = next;
+    }
+    length == 0
 }
 
 fn mesh_bounds(vertices: &[Vec3]) -> (Vec3, Vec3, [f32; 3]) {

@@ -27,7 +27,10 @@ assert_provenance
 echo "[2/12] formatting"
 cargo fmt --all -- --check
 bash scripts/check_source_layout.sh
+bash scripts/check_source_layout.sh examples
+bash scripts/check_source_layout.sh tests
 bash scripts/tests/release_snapshot_gate.sh
+bash scripts/tests/mapped_views_directory.sh
 bash scripts/tests/dense_scene_handshake.sh
 bash scripts/tests/dense_scene_semantics.sh
 
@@ -52,13 +55,13 @@ cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --all-features -- -D warnings
 
 echo "[7/12] public documentation"
-python3 scripts/check_documentation.py
 cargo test --doc --no-default-features
 cargo test --doc --no-default-features --features fonts
 cargo test --doc --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --no-default-features --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc --no-default-features --features fonts --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
+python3 scripts/check_documentation.py --rustdoc --consumer
 
 echo "[8/12] strict Linux Vulkan semantics"
 assert_provenance
@@ -108,6 +111,14 @@ grep -Fxq 'status=passed' "$output_dir/transparent-surface/completion.txt"
 grep -Fxq 'release_snapshot=1' "$output_dir/transparent-surface/completion.txt"
 cp "$output_dir/transparent-surface/completion.txt" "$output_dir/linux-transparent-surface.txt"
 
+assert_provenance
+SIM_ENGINE_REQUIRED_ADAPTER_PCI_BUS_ID="$required_adapter_pci_bus_id" \
+./scripts/mapped_views_gate.sh "$output_dir/mapped-views"
+grep -Fxq "vcs_sha=$start_sha" "$output_dir/mapped-views/completion.txt"
+grep -Fxq 'status=passed' "$output_dir/mapped-views/completion.txt"
+grep -Fxq 'mode=--check' "$output_dir/mapped-views/completion.txt"
+cp "$output_dir/mapped-views/completion.txt" "$output_dir/linux-mapped-views.txt"
+
 echo "[10/12] named rendering performance matrix"
 assert_provenance
 WGPU_BACKEND=vulkan \
@@ -151,6 +162,7 @@ package_id=$(cargo pkgid --offline)
 package_version=${package_id##*@}
 cp "${CARGO_TARGET_DIR:?}/package/sim-engine-$package_version.crate" "$artifact_root/package/"
 git archive --format=tar.gz --output="$artifact_root/source.tar.gz" "$start_sha"
+cp "$CARGO_TARGET_DIR/debug/examples/mapped_views" "$artifact_root/binaries/"
 for example in rendering_benchmark_suite text_ui_updates texture_lifecycle_3d layered_3d dense_scene_benchmark transparent_overlay; do
     cp "$CARGO_TARGET_DIR/release/examples/$example" "$artifact_root/binaries/"
 done

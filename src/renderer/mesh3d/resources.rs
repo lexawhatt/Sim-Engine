@@ -1,8 +1,7 @@
 //! Low-level instance, depth and mathematical-edge resources.
 
 use super::{
-    DEPTH_FORMAT, EdgeObjectUniform, HIDDEN_EDGE_DEPTH_BIAS, MeshEdgeGpu, MeshInstanceGpu,
-    SurfaceClipEdge, VISIBLE_EDGE_DEPTH_BIAS,
+    DEPTH_FORMAT, EDGE_DEPTH_BIAS, EdgeObjectUniform, MeshEdgeGpu, MeshInstanceGpu, SurfaceClipEdge,
 };
 
 pub(super) fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
@@ -25,33 +24,12 @@ pub(super) fn create_edge_pipeline(
     label: &'static str,
     clip_space: bool,
 ) -> wgpu::RenderPipeline {
-    let (vertex_entry, depth_bias) = if depth_compare == wgpu::CompareFunction::Greater {
-        (
-            "mesh3d_hidden_edge_vs_main",
-            wgpu::DepthBiasState {
-                constant: HIDDEN_EDGE_DEPTH_BIAS,
-                slope_scale: 0.0,
-                clamp: 0.0,
-            },
-        )
-    } else {
-        (
-            "mesh3d_visible_edge_vs_main",
-            wgpu::DepthBiasState {
-                constant: VISIBLE_EDGE_DEPTH_BIAS,
-                slope_scale: 0.0,
-                clamp: 0.0,
-            },
-        )
-    };
-    let vertex_entry = if clip_space {
-        if depth_compare == wgpu::CompareFunction::Greater {
-            "mesh3d_clipped_hidden_edge_vs_main"
-        } else {
-            "mesh3d_clipped_visible_edge_vs_main"
-        }
-    } else {
-        vertex_entry
+    let hidden = depth_compare == wgpu::CompareFunction::Greater;
+    let vertex_entry = match (clip_space, hidden) {
+        (false, false) => "mesh3d_visible_edge_vs_main",
+        (false, true) => "mesh3d_hidden_edge_vs_main",
+        (true, false) => "mesh3d_clipped_visible_edge_vs_main",
+        (true, true) => "mesh3d_clipped_hidden_edge_vs_main",
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -75,7 +53,10 @@ pub(super) fn create_edge_pipeline(
             depth_write_enabled: Some(false),
             depth_compare: Some(depth_compare),
             stencil: wgpu::StencilState::default(),
-            bias: depth_bias,
+            bias: wgpu::DepthBiasState {
+                constant: EDGE_DEPTH_BIAS,
+                ..Default::default()
+            },
         }),
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {

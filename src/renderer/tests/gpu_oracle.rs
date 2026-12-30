@@ -623,6 +623,7 @@ pub(super) fn run() {
             instance_buffer: Arc::new(create_particle_instance_buffer(&device, 2)),
             instances: particle_instances.to_vec(),
             visible_instances: Vec::new(),
+            selection: Default::default(),
             instance_capacity: 2,
             budget: ParticleRenderBudget::UNBOUNDED,
             statistics: particle_statistics(2, 1, 1),
@@ -650,6 +651,50 @@ pub(super) fn run() {
             particle_idle_statistics(2),
             "recovery must not preserve stale culling or draw statistics"
         );
+        // Simulate a skipped acquisition between validation and upload. The
+        // retry must still populate this restored buffer exactly once.
+        let mut recovered = recovered_particles_on_another_device;
+        let stride = ParticleRenderBudget::INSTANCE_BYTES;
+        for _ in 0..2 {
+            let preparation = recovered
+                .prepare_selection(camera_uniform, viewport, None)
+                .unwrap();
+            assert_eq!(preparation.visible_count, 1);
+            assert_eq!(recovered.pending_particle_bytes(), stride);
+        }
+        assert_eq!(recovered.upload_selection(&recovery_queue), stride);
+        recovery_queue.submit([]);
+        recovered
+            .prepare_selection(camera_uniform, viewport, None)
+            .unwrap();
+        assert_eq!(recovered.pending_particle_bytes(), 0);
+        assert_eq!(recovered.upload_selection(&recovery_queue), 0);
+
+        // Preparing a different compact list cannot evict the GPU contents
+        // until that list has actually been submitted for upload.
+        let distant = Camera2d::new(Vec2::new(1_000., 0.), 1.).unwrap();
+        let other = CameraUniform::new(distant, viewport).unwrap();
+        recovered.prepare_selection(other, viewport, None).unwrap();
+        assert_eq!(recovered.pending_particle_bytes(), stride);
+        assert_eq!(recovered.uploaded_particle_count(other, viewport), None);
+        assert_eq!(
+            recovered.uploaded_particle_count(camera_uniform, viewport),
+            Some(1)
+        );
+        // Skip the second camera and return to the original one with no upload.
+        recovered
+            .prepare_selection(camera_uniform, viewport, None)
+            .unwrap();
+        assert_eq!(recovered.pending_particle_bytes(), 0);
+        assert_eq!(recovered.upload_selection(&recovery_queue), 0);
+        recovered.prepare_selection(other, viewport, None).unwrap();
+        assert_eq!(recovered.upload_selection(&recovery_queue), stride);
+        recovery_queue.submit([]);
+        assert_eq!(
+            recovered.uploaded_particle_count(camera_uniform, viewport),
+            None
+        );
+        assert_eq!(recovered.uploaded_particle_count(other, viewport), Some(1));
 
         let image_pixels = vec![255, 0, 0, 255, 0, 255, 0, 128];
         let image_source = image::create_image_resources(
@@ -1626,7 +1671,7 @@ pub(super) fn run() {
         let image_view = image_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let image_uniform = ImageUniform {
             destination: [0.5, 1.0, -0.5, 0.0],
-            uv_rect: [0.25, 0.5, 0.25, 0.5],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
             tint: [1.0, 1.0, 1.0, 0.5],
             world_clip_x: [0.0; 4],
             world_clip_y: [0.0; 4],
@@ -1661,7 +1706,7 @@ pub(super) fn run() {
         });
         let world_image_uniform = ImageUniform {
             destination: [0.0; 4],
-            uv_rect: [0.75, 0.5, 0.75, 0.5],
+            uv_rect: [1.0, 0.0, 1.0, 1.0],
             tint: [1.0, 1.0, 1.0, 0.5],
             world_clip_x: [0.0, 1.0, 0.0, 1.0],
             world_clip_y: [1.0, 1.0, -1.0, -1.0],
@@ -1844,12 +1889,12 @@ pub(super) fn run() {
         let image_instances = [
             image::ImageInstance {
                 destination: [0.0, 0.0, 1.0, 1.0],
-                uv_rect: [0.25, 0.5, 0.25, 0.5],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
                 tint: Color::WHITE.to_array(),
             },
             image::ImageInstance {
                 destination: [1.0, 0.0, 1.0, 1.0],
-                uv_rect: [0.75, 0.5, 0.75, 0.5],
+                uv_rect: [1.0, 0.0, 1.0, 1.0],
                 tint: Color::WHITE.with_alpha(0.5).to_array(),
             },
         ];

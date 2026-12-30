@@ -220,18 +220,17 @@ pub(in crate::renderer::mesh3d) fn assert_gpu_surface_contract(
                             counts.generated_triangles,
                             counts.generated_upload_bytes,
                         );
-                        let checked = renderer
-                            .preflight_scene3d(
-                                device,
-                                &identity,
-                                &target,
-                                &scene,
-                                camera,
-                                exact_budget,
-                            )
-                            .unwrap()
-                            .1
-                            .report;
+                        let checked = Mesh3dRenderer::preflight_scene3d(
+                            device,
+                            &identity,
+                            &target,
+                            &scene,
+                            camera,
+                            exact_budget,
+                        )
+                        .unwrap()
+                        .1
+                        .report;
                         assert_eq!(checked, counts);
                         for budget in [
                             Mesh3dRenderBudget::new(
@@ -294,18 +293,17 @@ pub(in crate::renderer::mesh3d) fn assert_gpu_surface_contract(
                     );
                     scene.set_visible(object, false).unwrap();
                     assert_eq!(
-                        renderer
-                            .preflight_scene3d(
-                                device,
-                                &identity,
-                                &target,
-                                &scene,
-                                camera,
-                                Mesh3dRenderBudget::new(0, 0, 0)
-                            )
-                            .unwrap()
-                            .1
-                            .report,
+                        Mesh3dRenderer::preflight_scene3d(
+                            device,
+                            &identity,
+                            &target,
+                            &scene,
+                            camera,
+                            Mesh3dRenderBudget::new(0, 0, 0)
+                        )
+                        .unwrap()
+                        .1
+                        .report,
                         Mesh3dPreflightReport::default()
                     );
                 }
@@ -399,11 +397,11 @@ fn assert_total_surface_budget(
         .unwrap();
     let exact = Mesh3dRenderBudget::new(6, 2, 6 * std::mem::size_of::<SurfaceClipVertex>())
         .with_max_surface_triangles(4);
-    let checked = renderer
-        .preflight_scene3d(device, identity, &target, &scene, camera, exact)
-        .unwrap()
-        .1
-        .report;
+    let checked =
+        Mesh3dRenderer::preflight_scene3d(device, identity, &target, &scene, camera, exact)
+            .unwrap()
+            .1
+            .report;
     assert_eq!(checked.submitted_triangle_count(), 4);
     assert_eq!(checked.generated_object_count(), 1);
     assert_eq!(checked.generated_triangle_count(), 2);
@@ -441,18 +439,17 @@ fn assert_total_surface_budget(
         scene
             .try_push(mesh, Transform3d::IDENTITY, surface)
             .unwrap();
-        let checked = renderer
-            .preflight_scene3d(
-                device,
-                identity,
-                &target,
-                &scene,
-                camera,
-                Mesh3dRenderBudget::new(0, 0, 0).with_max_surface_triangles(submitted),
-            )
-            .unwrap()
-            .1
-            .report;
+        let checked = Mesh3dRenderer::preflight_scene3d(
+            device,
+            identity,
+            &target,
+            &scene,
+            camera,
+            Mesh3dRenderBudget::new(0, 0, 0).with_max_surface_triangles(submitted),
+        )
+        .unwrap()
+        .1
+        .report;
         assert_eq!(checked.submitted_triangle_count(), submitted);
         assert_eq!(checked.generated_object_count(), generated_objects);
         assert_eq!(checked.generated_triangle_count(), 0);
@@ -466,19 +463,18 @@ fn assert_total_surface_budget(
         )
         .unwrap();
     assert_eq!(
-        renderer
-            .preflight_scene3d(
-                device,
-                identity,
-                &target,
-                &empty,
-                camera,
-                Mesh3dRenderBudget::new(0, 0, 0).with_max_surface_triangles(0),
-            )
-            .unwrap()
-            .1
-            .report
-            .submitted_triangle_count(),
+        Mesh3dRenderer::preflight_scene3d(
+            device,
+            identity,
+            &target,
+            &empty,
+            camera,
+            Mesh3dRenderBudget::new(0, 0, 0).with_max_surface_triangles(0),
+        )
+        .unwrap()
+        .1
+        .report
+        .submitted_triangle_count(),
         0,
     );
 }
@@ -632,17 +628,16 @@ fn assert_attribution(
             }
         }
         let id = invalid_id.unwrap();
-        let error = renderer
-            .preflight_scene3d(
-                device,
-                identity,
-                &target,
-                &scene,
-                camera,
-                Mesh3dRenderBudget::default(),
-            )
-            .err()
-            .unwrap();
+        let error = Mesh3dRenderer::preflight_scene3d(
+            device,
+            identity,
+            &target,
+            &scene,
+            camera,
+            Mesh3dRenderBudget::default(),
+        )
+        .err()
+        .unwrap();
         assert_eq!(error.object_id(), Some(id));
         assert!(matches!(
             error,

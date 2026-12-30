@@ -2,12 +2,21 @@
 
 use super::{
     Arc, Camera3d, LogicalViewport, Mesh3d, Mesh3dPreflightReport, Mesh3dRenderBudget,
-    Mesh3dRenderError, Mesh3dRenderReport, Mesh3dResourceError, RenderTarget3d, RetainedMesh3d,
-    Scene3d, Scene3dRestoreReport, WgpuRenderer, create_depth_texture, create_retained_mesh,
-    restore_retained_mesh, restore_scene3d_resources, target_pixels_per_logical,
+    Mesh3dRenderError, Mesh3dRenderReport, Mesh3dRenderer, Mesh3dResourceError, RenderTarget3d,
+    RetainedMesh3d, Scene3d, Scene3dRestoreReport, WgpuRenderer, create_depth_texture,
+    create_retained_mesh, restore_retained_mesh, restore_scene3d_resources,
+    target_pixels_per_logical,
 };
 
 impl WgpuRenderer {
+    pub(super) fn mesh3d_texture_layout(&self) -> &wgpu::BindGroupLayout {
+        &self
+            .mesh3d_renderer
+            .get(&self.device, self.config.format)
+            .textures
+            .layout
+    }
+
     /// Uploads validated immutable topology into retained GPU buffers.
     ///
     /// Counts, byte arithmetic, draw-count representation, and active-device
@@ -37,7 +46,7 @@ impl WgpuRenderer {
             &self.device,
             &self.queue,
             Arc::clone(&self.renderer_identity),
-            &self.mesh3d_renderer.textures.layout,
+            self.mesh3d_texture_layout(),
             source,
         )
     }
@@ -46,19 +55,25 @@ impl WgpuRenderer {
     ///
     /// Distinct shared mesh and texture resources are uploaded once. Per-handle
     /// texture/filter/tint choices remain independent when topology is shared.
-    /// Object IDs, insertion
-    /// order, transforms, styles, visibility, scene provenance, and the next ID
-    /// remain unchanged. If any capacity or host-staging allocation fails, the
-    /// original scene is not modified. Targets remain separate resources and
-    /// must be restored with [`WgpuRenderer::restore_render_target3d`].
+    /// An already-current or empty scene needs no staging or pipeline setup.
+    /// Restoring an empty scene binds future insertions to this renderer.
+    /// Object IDs, insertion order, transforms, styles, visibility, scene
+    /// provenance and the next ID remain unchanged. A capacity or staging
+    /// allocation failure preserves the original scene. Restore targets
+    /// separately with [`WgpuRenderer::restore_render_target3d`].
     pub fn restore_scene3d(
         &self,
         scene: &mut Scene3d,
     ) -> Result<Scene3dRestoreReport, Mesh3dResourceError> {
+        if let Some(report) =
+            Scene3dRestoreReport::restore_without_upload(scene, &self.renderer_identity)
+        {
+            return Ok(report);
+        }
         restore_scene3d_resources(
             &self.device,
             &self.queue,
-            &self.mesh3d_renderer.textures.layout,
+            self.mesh3d_texture_layout(),
             Arc::clone(&self.renderer_identity),
             scene,
         )
@@ -103,11 +118,13 @@ impl WgpuRenderer {
     /// Draws retained opaque/masked surfaces, sorted blended surfaces, then edges
     /// into a reusable premultiplied color/depth target.
     ///
-    /// Object insertion order does not determine visibility. Every surface
-    /// writes and tests hardware depth. Model transforms are uploaded through a
-    /// reusable instance buffer. Wholly inside objects retain their indexed
-    /// topology; crossing surfaces use bounded homogeneous CPU clipping against
-    /// all six frustum planes. Ambiguous classification/orientation produces an
+    /// Opaque and surviving masked fragments test and write depth. Blended
+    /// surfaces test without writing depth and draw back to front by the
+    /// camera-forward depth of each transformed bounds center. Ties follow
+    /// insertion order. A reusable instance buffer holds the model transforms.
+    /// Wholly inside objects retain their indexed topology. Crossing surfaces
+    /// use bounded homogeneous CPU clipping against all six frustum planes.
+    /// Ambiguous classification or orientation produces an
     /// object-attributed error. Explicit display edges retain their complete
     /// interval-validated homogeneous shader clipper.
     pub fn render_scene3d_to_target(
@@ -127,9 +144,9 @@ impl WgpuRenderer {
     /// Validates every visible object and exact submitted/generated work without
     /// changing target pixels, retained resources or submitting GPU work.
     ///
-    /// This is the same authoritative preflight used by rendering. Private
-    /// bounded scratch may be allocated; the report is not a reusable draw
-    /// authorization after the scene, target or camera changes.
+    /// This is the same authoritative preflight used by rendering. It may
+    /// allocate bounded scratch and leaves 3D pipelines uninitialized if cold.
+    /// A scene, target or camera change invalidates the report.
     /// [`Mesh3dRenderBudget::surface_policy`] controls filled surfaces only.
     /// Native mode reports no CPU clipped/discarded source counts.
     pub fn validate_scene3d_for_target(
@@ -139,16 +156,15 @@ impl WgpuRenderer {
         camera: Camera3d,
         budget: Mesh3dRenderBudget,
     ) -> Result<Mesh3dPreflightReport, Mesh3dRenderError> {
-        self.mesh3d_renderer
-            .preflight_scene3d(
-                &self.device,
-                &self.renderer_identity,
-                target,
-                scene,
-                camera,
-                budget,
-            )
-            .map(|(_, frame)| frame.report)
+        Mesh3dRenderer::preflight_scene3d(
+            &self.device,
+            &self.renderer_identity,
+            target,
+            scene,
+            camera,
+            budget,
+        )
+        .map(|(_, frame)| frame.report)
     }
 
     /// Draws a scene with explicit surface policy and submitted/generated limits.
@@ -167,15 +183,17 @@ impl WgpuRenderer {
         camera: Camera3d,
         budget: Mesh3dRenderBudget,
     ) -> Result<Mesh3dRenderReport, Mesh3dRenderError> {
-        self.mesh3d_renderer.render_scene3d_with_timing(
-            &self.device,
-            &self.queue,
-            &self.renderer_identity,
-            target,
-            scene,
-            camera,
-            budget,
-            Some(&mut self.gpu_timing),
-        )
+        self.mesh3d_renderer
+            .get_mut(&self.device, self.config.format)
+            .render_scene3d_with_timing(
+                &self.device,
+                &self.queue,
+                &self.renderer_identity,
+                target,
+                scene,
+                camera,
+                budget,
+                Some(&mut self.gpu_timing),
+            )
     }
 }

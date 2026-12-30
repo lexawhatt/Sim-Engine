@@ -3,9 +3,10 @@
 use std::time::Instant;
 
 use super::{
-    FrameComposer, FrameComposerError, FrameItem, FramePassOptions, FrameSourceKind,
+    FrameComposer, FrameComposerError, FrameItem, FramePassOptions, FramePayload, FrameSourceKind,
     FrameSourceStatistics, FrameStatistics, ReadyGeometry, ReadyItem, ReadySource,
-    ResolvedViewport, RetainedResourceAccounting, add_tessellation_stats, retained_key,
+    ResolvedViewport, ResourceClass, RetainedResourceAccounting, add_tessellation_stats,
+    retained_key,
 };
 use crate::renderer::{
     CameraUniform, LogicalViewport, PreparedDrawBatch, RendererFrameError,
@@ -36,13 +37,13 @@ impl<'frame> FrameComposer<'frame> {
         self.push_accounted_item(
             &[
                 RetainedResourceAccounting::new(
-                    retained_key(batch, 36),
+                    retained_key(batch, ResourceClass::ScreenPrimitives),
                     batch.retained_cpu_bytes(),
                     0,
                     0,
                 ),
                 RetainedResourceAccounting::new(
-                    retained_key(&batch.instance_buffer, 37),
+                    retained_key(&batch.instance_buffer, ResourceClass::PrimitiveBuffer),
                     0,
                     batch.gpu_buffer_bytes(),
                     0,
@@ -58,10 +59,10 @@ impl<'frame> FrameComposer<'frame> {
                 source_counts: FrameSourceStatistics::single(FrameSourceKind::PreparedScene),
                 ..FrameStatistics::default()
             },
-            FrameItem::ScreenPrimitives {
-                batch,
+            FrameItem {
                 options,
                 insertion: self.next_insertion,
+                payload: FramePayload::ScreenPrimitives { batch },
             },
         )
     }

@@ -446,7 +446,7 @@ impl WgpuRenderer {
             &self.device,
             &self.queue,
             &self.renderer_identity,
-            &self.mesh3d_renderer.textures.layout,
+            self.mesh3d_texture_layout(),
             width,
             height,
             pixels,
@@ -467,7 +467,7 @@ impl WgpuRenderer {
             &self.device,
             &self.queue,
             &self.renderer_identity,
-            &self.mesh3d_renderer.textures.layout,
+            self.mesh3d_texture_layout(),
             width,
             height,
             pixels,
@@ -482,7 +482,7 @@ impl WgpuRenderer {
             &self.device,
             &self.queue,
             &self.renderer_identity,
-            &self.mesh3d_renderer.textures.layout,
+            self.mesh3d_texture_layout(),
             source,
         )
     }
@@ -716,8 +716,8 @@ fn create_bindings(
 
 pub(super) struct PreparedTextureRestore {
     pub(super) key: usize,
-    pub(super) source: Texture3d,
-    pub(super) chain: Option<CpuMipChain>,
+    pub(super) preserves_alpha: bool,
+    pub(super) chain: CpuMipChain,
 }
 
 pub(super) fn prepare_scene_restoration(
@@ -725,30 +725,16 @@ pub(super) fn prepare_scene_restoration(
     identity: &Arc<()>,
     scene: &Scene3d,
 ) -> Result<Vec<PreparedTextureRestore>, Mesh3dResourceError> {
-    let mut prepared = Vec::new();
-    prepared
-        .try_reserve_exact(scene.object_count())
-        .map_err(|_| Mesh3dResourceError::HostAllocationFailed {
-            requested_bytes: scene
-                .object_count()
-                .saturating_mul(std::mem::size_of::<PreparedTextureRestore>())
-                as u64,
-        })?;
-    for instance in scene.instances() {
-        if let Some(material) = instance.mesh.material()
-            && !material.texture().belongs_to(identity)
-        {
-            prepared.push(PreparedTextureRestore {
-                key: material.texture().identity_key(),
-                source: material.texture().clone(),
-                chain: None,
-            });
-        }
-    }
-    prepared.sort_unstable_by_key(|texture| texture.key);
-    prepared.dedup_by_key(|texture| texture.key);
-    for texture in &mut prepared {
-        let source = &texture.source;
+    let pending = super::scene_restore::distinct_sources(
+        scene
+            .instances()
+            .iter()
+            .filter_map(|instance| instance.mesh.material().map(|material| material.texture()))
+            .filter(|texture| !texture.belongs_to(identity)),
+        Texture3d::identity_key,
+    )?;
+    let mut prepared = super::scene_restore::staging(pending.len())?;
+    for source in pending {
         image::validate_image_shape(
             source.size().0,
             source.size().1,
@@ -762,13 +748,15 @@ pub(super) fn prepare_scene_restoration(
             .chain
             .validate_device_limit(device.limits().max_texture_dimension_2d)
             .map_err(|error| Mesh3dResourceError::Texture(Texture3dError::Image(error)))?;
-        texture.chain = Some(
-            source
+        prepared.push(PreparedTextureRestore {
+            key: source.identity_key(),
+            preserves_alpha: source.preserves_alpha(),
+            chain: source
                 .storage
                 .chain
                 .try_clone()
                 .map_err(|error| Mesh3dResourceError::Texture(Texture3dError::Image(error)))?,
-        );
+        });
     }
     Ok(prepared)
 }

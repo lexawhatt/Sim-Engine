@@ -121,8 +121,7 @@ cargo build --manifest-path "$staged/source/Cargo.toml" --offline --locked \
 binary="$staged/dense_scene_benchmark"
 install -m 555 "$CARGO_TARGET_DIR/release/examples/dense_scene_benchmark" "$binary"
 (cd "$staged" && sha256sum dense_scene_benchmark) >"$staged/binary-sha256.txt"
-(cd "$staged" && sha256sum source/examples/dense_scene_benchmark.rs \
-    source/examples/support/dense_scene_*.rs) >"$staged/fixture-sha256.txt"
+(cd "$staged" && sha256sum source/examples/benchmarks/dense_scene_benchmark/*.rs) >"$staged/fixture-sha256.txt"
 assert_provenance
 failures=0
 completed=0

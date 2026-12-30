@@ -1,9 +1,9 @@
 //! Ordered snapshots of already prepared glyph runs sharing one atlas.
 
 use super::{
-    Color, GlyphAtlas2d, GlyphError, GlyphRun2d, ImageBatch2d, ImageBatchBudget,
+    Color, GlyphAtlas2d, GlyphError, GlyphId, GlyphRun2d, ImageBatch2d, ImageBatchBudget,
     ImageBatchPlacement, ImageBatchUploadReport, ImageSprite2d, LogicalScreenPosition,
-    LogicalViewportRegion, ScreenClipRect, WgpuRenderer, image,
+    LogicalViewportRegion, ScreenClipRect, WgpuRenderer, glyph, image,
 };
 
 #[cfg(test)]
@@ -59,7 +59,7 @@ impl<'run> GlyphRunPlacement2d<'run> {
 
 /// Explicit limits for a retained many-placement glyph batch.
 ///
-/// Retained bytes cover sprite descriptions, reusable instance conversion
+/// Retained bytes cover glyph IDs, sprite descriptions, reusable instance conversion
 /// storage, and clip spans. Atlas storage, input runs and backend allocations are
 /// separate. GPU capacity remains bounded by the glyph count and device limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,8 +70,9 @@ pub struct GlyphBatchBudget {
 }
 
 impl GlyphBatchBudget {
-    /// CPU bytes required by one glyph-capacity slot, excluding clip spans.
-    pub const RETAINED_BYTES_PER_GLYPH: usize = ImageBatchBudget::RETAINED_BYTES_PER_SPRITE;
+    /// CPU bytes per glyph slot, including the recovery ID, excluding clip spans.
+    pub const RETAINED_BYTES_PER_GLYPH: usize =
+        ImageBatchBudget::RETAINED_BYTES_PER_SPRITE + std::mem::size_of::<GlyphId>();
     /// Maximum additional CPU bytes for one non-empty placement's clip span.
     pub const RETAINED_BYTES_PER_PLACEMENT: usize = std::mem::size_of::<GlyphBatchSpan>();
 
@@ -140,6 +141,8 @@ pub(in crate::renderer) struct GlyphBatchSpan {
 pub struct GlyphBatch2d {
     pub(in crate::renderer) batch: ImageBatch2d,
     pub(in crate::renderer) spans: Vec<GlyphBatchSpan>,
+    // Parallel with batch.sprites(): the sprite already retains the source rect.
+    glyph_ids: Vec<GlyphId>,
     placement_count: usize,
     budget: GlyphBatchBudget,
 }
@@ -159,7 +162,7 @@ impl GlyphBatch2d {
     }
     /// Returns reusable glyph storage capacity, excluding clip metadata.
     pub fn capacity(&self) -> usize {
-        self.batch.capacity()
+        self.glyph_ids.capacity().min(self.batch.capacity())
     }
     /// Returns the limits retained for updates and device restoration.
     pub const fn budget(&self) -> GlyphBatchBudget {
@@ -169,7 +172,10 @@ impl GlyphBatch2d {
     pub fn recovery_memory_bytes(&self) -> usize {
         self.batch
             .recovery_memory_bytes()
-            .saturating_add(span_bytes(self.spans.capacity()))
+            .saturating_add(metadata_bytes(
+                self.glyph_ids.capacity(),
+                self.spans.capacity(),
+            ))
     }
     /// Returns actual GPU instance-buffer allocation bytes, including spare capacity.
     pub fn gpu_allocation_bytes(&self) -> usize {
@@ -238,8 +244,8 @@ impl WgpuRenderer {
     /// allocation failure preserves the old drawable batch. Source run mutations
     /// are not observed until this call. Clip-only changes do not upload glyphs;
     /// translation/tint changes update instance data without redoing text layout.
-    /// Shrinking retains reusable capacity. GPU/device failure is not a rollback
-    /// of queue work already submitted.
+    /// Shrinking retains spare capacity unless another array needs its budget.
+    /// Device failure cannot roll back previously submitted queue work.
     pub fn update_glyph_batch(
         &self,
         atlas: &GlyphAtlas2d,
@@ -253,8 +259,9 @@ impl WgpuRenderer {
     /// Restores a snapshot against the restored copy of its original atlas.
     ///
     /// The original runs need not remain alive. Translation, tint, clips and
-    /// painter order are preserved. Another atlas, even with identical pixels,
-    /// is rejected. The restored batch has no viewport-dependent cached proof.
+    /// painter order are preserved. The atlas must share the recovery identity
+    /// and still map every used glyph ID to the same texel rectangle. Additional
+    /// entries are allowed. The restored batch has no cached viewport proof.
     pub fn restore_glyph_batch(
         &self,
         atlas: &GlyphAtlas2d,
@@ -265,7 +272,7 @@ impl WgpuRenderer {
             &self.device,
             &self.queue,
             std::sync::Arc::clone(&self.renderer_identity),
-            &atlas.image,
+            atlas,
             source,
         )
     }
@@ -275,19 +282,27 @@ fn restore_resources(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     renderer_identity: std::sync::Arc<()>,
-    image: &super::Image2d,
+    atlas: &GlyphAtlas2d,
     source: &GlyphBatch2d,
 ) -> Result<GlyphBatch2d, GlyphError> {
+    let image = &atlas.image;
     if !std::sync::Arc::ptr_eq(
         &image.recovery_identity,
         &source.batch.image_recovery_identity,
     ) {
         return Err(super::ImageError::RecoverySourceMismatch.into());
     }
+    glyph::validate_glyph_sources(
+        atlas.entries(),
+        source.glyph_ids.iter().copied(),
+        source.batch.sprites(),
+    )?;
     image::preflight_image_batch_capacity(device, source.glyph_count(), source.batch.budget())?;
-    let mut spans = reserve_spans(source.spans.len())?;
+    let mut spans = reserve_metadata(source.spans.len())?;
+    let mut glyph_ids = reserve_metadata(source.glyph_ids.len())?;
+    let restored_budget = image_budget(source.budget, glyph_ids.capacity(), spans.capacity())?;
     spans.extend_from_slice(&source.spans);
-    let restored_budget = image_budget(source.budget, spans.capacity())?;
+    glyph_ids.extend_from_slice(&source.glyph_ids);
     let batch = image::restore_image_batch_resources(
         device,
         queue,
@@ -299,23 +314,26 @@ fn restore_resources(
     Ok(GlyphBatch2d {
         batch,
         spans,
+        glyph_ids,
         placement_count: source.placement_count,
         budget: source.budget,
     })
 }
 
-fn span_bytes(count: usize) -> usize {
-    count.saturating_mul(std::mem::size_of::<GlyphBatchSpan>())
+fn metadata_bytes(glyphs: usize, spans: usize) -> usize {
+    glyphs
+        .saturating_mul(std::mem::size_of::<GlyphId>())
+        .saturating_add(spans.saturating_mul(std::mem::size_of::<GlyphBatchSpan>()))
 }
 
-fn reserve_spans(count: usize) -> Result<Vec<GlyphBatchSpan>, GlyphError> {
-    let mut spans = Vec::new();
-    spans
+fn reserve_metadata<T>(count: usize) -> Result<Vec<T>, GlyphError> {
+    let mut values = Vec::new();
+    values
         .try_reserve_exact(count)
         .map_err(|_| GlyphError::AllocationFailed {
-            requested_bytes: span_bytes(count),
+            requested_bytes: count.saturating_mul(std::mem::size_of::<T>()),
         })?;
-    Ok(spans)
+    Ok(values)
 }
 
 fn placed_sprite(
@@ -397,26 +415,26 @@ fn validate_placements(
 
 fn image_budget(
     budget: GlyphBatchBudget,
+    glyph_capacity: usize,
     span_capacity: usize,
 ) -> Result<ImageBatchBudget, GlyphError> {
-    let remaining = budget
-        .max_retained_bytes
-        .checked_sub(span_bytes(span_capacity))
-        .ok_or(GlyphError::MetadataBudgetExceeded {
-            limit: budget.max_retained_bytes,
-            actual: span_bytes(span_capacity),
-        })?;
+    let metadata = metadata_bytes(glyph_capacity, span_capacity);
+    let remaining = budget.max_retained_bytes.saturating_sub(metadata);
     if remaining < ImageBatchBudget::RETAINED_BYTES_PER_SPRITE {
         return Err(GlyphError::MetadataBudgetExceeded {
             limit: budget.max_retained_bytes,
-            actual: span_bytes(span_capacity)
-                .saturating_add(ImageBatchBudget::RETAINED_BYTES_PER_SPRITE),
+            actual: metadata.saturating_add(ImageBatchBudget::RETAINED_BYTES_PER_SPRITE),
         });
     }
     Ok(ImageBatchBudget::new(budget.max_glyphs, remaining)?)
 }
 
-fn fill_spans(spans: &mut Vec<GlyphBatchSpan>, placements: &[GlyphRunPlacement2d<'_>]) {
+fn fill_metadata(
+    glyph_ids: &mut Vec<GlyphId>,
+    spans: &mut Vec<GlyphBatchSpan>,
+    placements: &[GlyphRunPlacement2d<'_>],
+) {
+    glyph_ids.clear();
     spans.clear();
     let mut first = 0_u32;
     for entry in placements {
@@ -424,6 +442,7 @@ fn fill_spans(spans: &mut Vec<GlyphBatchSpan>, placements: &[GlyphRunPlacement2d
         if count == 0 {
             continue;
         }
+        glyph_ids.extend(entry.run.glyphs().iter().map(|glyph| glyph.glyph()));
         let end = first + count;
         if let Some(last) = spans.last_mut()
             && last.clip == entry.clip
@@ -449,9 +468,10 @@ fn create_resources(
     budget: GlyphBatchBudget,
 ) -> Result<GlyphBatch2d, GlyphError> {
     let (count, span_count) = validate_placements(image, placements, budget)?;
-    image::preflight_image_batch_capacity(device, count, image_budget(budget, span_count)?)?;
-    let mut spans = reserve_spans(span_count)?;
-    let image_budget = image_budget(budget, spans.capacity())?;
+    image::preflight_image_batch_capacity(device, count, image_budget(budget, count, span_count)?)?;
+    let mut spans = reserve_metadata(span_count)?;
+    let mut glyph_ids = reserve_metadata(count)?;
+    let image_budget = image_budget(budget, glyph_ids.capacity(), spans.capacity())?;
     image::preflight_image_batch_capacity(device, count, image_budget)?;
     let mut sprites = Vec::new();
     sprites
@@ -472,10 +492,11 @@ fn create_resources(
         sprites,
         image_budget,
     )?;
-    fill_spans(&mut spans, placements);
+    fill_metadata(&mut glyph_ids, &mut spans, placements);
     Ok(GlyphBatch2d {
         batch,
         spans,
+        glyph_ids,
         placement_count: placements.len(),
         budget,
     })
@@ -490,15 +511,29 @@ fn update_resources(
 ) -> Result<GlyphBatchUploadReport, GlyphError> {
     image::validate_batch_image(image, &batch.batch)?;
     let (count, span_count) = validate_placements(image, placements, batch.budget)?;
-    image::preflight_image_batch_capacity(device, count, image_budget(batch.budget, span_count)?)?;
-    let old_span_bytes = span_bytes(batch.spans.capacity());
-    let replacement = (span_count > batch.spans.capacity())
-        .then(|| reserve_spans(span_count))
+    image::preflight_image_batch_capacity(
+        device,
+        count,
+        image_budget(batch.budget, count, span_count)?,
+    )?;
+    let old_glyphs = batch.glyph_ids.capacity();
+    let old_spans = batch.spans.capacity();
+    // Extra clip spans may displace spare glyph storage and vice versa. Only
+    // compact when keeping spare metadata would crowd out the active sprites.
+    let compact = metadata_bytes(old_glyphs.max(count), old_spans.max(span_count))
+        .saturating_add(image::batch_retained_bytes(count.max(1)))
+        > batch.budget.max_retained_bytes;
+    let new_spans = (span_count > old_spans || (compact && span_count < old_spans))
+        .then(|| reserve_metadata(span_count))
         .transpose()?;
-    let span_capacity = replacement
-        .as_ref()
-        .map_or(batch.spans.capacity(), Vec::capacity);
-    let budget = image_budget(batch.budget, span_capacity)?;
+    let new_ids = (count > old_glyphs || (compact && count < old_glyphs))
+        .then(|| reserve_metadata(count))
+        .transpose()?;
+    let budget = image_budget(
+        batch.budget,
+        new_ids.as_ref().map_or(old_glyphs, Vec::capacity),
+        new_spans.as_ref().map_or(old_spans, Vec::capacity),
+    )?;
     // The common updater validates each transformed sprite exactly once, and
     // verifies the full count before any publication. A failed transformation
     // removes an entry here, so count validation rejects the entire update.
@@ -525,16 +560,18 @@ fn update_resources(
     })?;
     let peak_retained_bytes = instances
         .peak_retained_bytes()
-        .saturating_add(old_span_bytes)
-        .saturating_add(if replacement.is_some() {
-            span_bytes(span_capacity)
-        } else {
-            0
-        });
-    if let Some(spans) = replacement {
+        .saturating_add(metadata_bytes(old_glyphs, old_spans))
+        .saturating_add(metadata_bytes(
+            new_ids.as_ref().map_or(0, Vec::capacity),
+            new_spans.as_ref().map_or(0, Vec::capacity),
+        ));
+    if let Some(spans) = new_spans {
         batch.spans = spans;
     }
-    fill_spans(&mut batch.spans, placements);
+    if let Some(ids) = new_ids {
+        batch.glyph_ids = ids;
+    }
+    fill_metadata(&mut batch.glyph_ids, &mut batch.spans, placements);
     batch.placement_count = placements.len();
     Ok(GlyphBatchUploadReport {
         instances,

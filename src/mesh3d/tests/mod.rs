@@ -102,6 +102,29 @@ fn mesh_rejects_invalid_and_degenerate_topology() {
 }
 
 #[test]
+fn triangle_degeneracy_is_invariant_under_all_index_permutations() {
+    for indices in [
+        [0, 1, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [0, 2, 1],
+        [2, 1, 0],
+        [1, 0, 2],
+    ] {
+        for (large, small) in [(2.0_f32.powi(60), 1.0), (f32::MAX, f32::from_bits(1))] {
+            let far = vector(large, large, 0.0);
+            let near = vector(small, 0.0, 0.0);
+            assert!(Mesh3d::new(vec![far, Vec3::ZERO, near], indices.to_vec()).is_ok());
+            let aligned = vector(small, small, 0.0);
+            assert_eq!(
+                Mesh3d::new(vec![far, Vec3::ZERO, aligned], indices.to_vec()),
+                Err(Mesh3dError::DegenerateTriangle { triangle: 0 })
+            );
+        }
+    }
+}
+
+#[test]
 fn mesh_rejects_duplicate_undirected_display_edges() {
     let vertices = vec![
         vector(0.0, 0.0, 0.0),

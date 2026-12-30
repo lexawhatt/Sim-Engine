@@ -186,3 +186,47 @@ fn pre_present_notification_only_paces_synchronized_surface_modes() {
     invoke_pre_present_notify(RendererSurfacePresentMode::Fifo, None);
     assert_eq!(calls.load(Ordering::Relaxed), 3);
 }
+
+#[test]
+fn recovery_timeout_is_distinct_from_reported_loss() {
+    use super::config::recovery_poll_status;
+    assert!(matches!(
+        recovery_poll_status(Err(wgpu::PollError::Timeout), false),
+        Err(RendererInitError::RecoveryTimeout)
+    ));
+    assert_eq!(
+        recovery_poll_status(Err(wgpu::PollError::Timeout), true).unwrap(),
+        DeviceRecoveryStatus::DeviceLost
+    );
+    for status in [
+        wgpu::PollStatus::WaitSucceeded,
+        wgpu::PollStatus::QueueEmpty,
+    ] {
+        assert_eq!(
+            recovery_poll_status(Ok(status), false).unwrap(),
+            DeviceRecoveryStatus::QueueDrained
+        );
+    }
+    assert!(matches!(
+        recovery_poll_status(Err(wgpu::PollError::WrongSubmissionIndex(5, 1)), false),
+        Err(RendererInitError::RecoveryPoll(_))
+    ));
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn recovery_only_intercepts_poll_failure_with_backend_loss_notification() {
+    use super::config::wait_for_recovery;
+    use std::sync::atomic::AtomicBool;
+    let lost = AtomicBool::new(false);
+    assert!(std::panic::catch_unwind(|| wait_for_recovery(&lost, || panic!("unrelated"))).is_err());
+    let status = wait_for_recovery(&lost, || {
+        lost.store(true, Ordering::Release);
+        panic!("simulated backend failure after notification")
+    });
+    assert_eq!(status.unwrap(), DeviceRecoveryStatus::DeviceLost);
+    assert_eq!(
+        wait_for_recovery(&lost, || panic!("already lost")).unwrap(),
+        DeviceRecoveryStatus::DeviceLost
+    );
+}

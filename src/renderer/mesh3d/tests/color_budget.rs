@@ -92,10 +92,10 @@ pub(super) fn assert_gpu_color_budget(
     let exact_bytes =
         6 * (std::mem::size_of::<SurfaceClipVertex>() + std::mem::size_of::<MeshColorGpu>());
     let exact = Mesh3dRenderBudget::new(6, 2, exact_bytes);
-    let frame = renderer
-        .preflight_scene3d(device, &identity, &target, &scene, camera, exact)
-        .unwrap()
-        .1;
+    let frame =
+        Mesh3dRenderer::preflight_scene3d(device, &identity, &target, &scene, camera, exact)
+            .unwrap()
+            .1;
     assert_eq!(frame.vertices.len(), 6);
     assert_eq!(frame.colors.len(), 6);
     assert_eq!(frame.report.generated_upload_bytes(), exact_bytes);

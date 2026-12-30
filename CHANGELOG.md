@@ -5,6 +5,83 @@ uses a Keep a Changelog-style structure and Semantic Versioning. While the
 public API is pre-1.0, minor releases may contain documented source-breaking
 changes.
 
+## 0.7.0 - 2026-12-30
+
+### Added
+
+- Batch world-space atlas placements with per-sprite pivots, rotation, flips
+  and linear RGBA tint using `WorldSprite2d` and `WorldSpriteBatch2d`.
+- Draw a convex `TexturedPolygon2d` with explicit `ImageVertex2d` UVs from an
+  atlas region or a premultiplied render target. The `mapped_views`
+  fixture includes pixel checks and separate multi-camera diagnostics.
+- Validate a viewport-local perimeter with `ConvexBoundary2d` before creating
+  a GPU target. CPU consumers can also inspect `ScalarField::value_allocation_bytes`
+  and specify `ScalarFieldSampling` without enabling `wgpu`.
+- `drawing2d`, `drawing3d`, `typography` and `diagnostics` group common imports.
+  Existing crate-root paths remain available.
+- Explicit `WgpuRenderer::warm_up_3d`, `is_3d_initialized` and
+  `recover_device_and_surface_with_timeout`. Direct streaming scenes expose
+  preparation intervals and a `streaming_geometry_checks` counter.
+- A standalone eclipse lesson and five animated examples cover strokes,
+  atlas mapping, scalar fields and particles, retained text and lit 3D.
+  The animated examples can export a frame with `--capture FILE.png --time S`.
+- `ParticleStatistics::uploaded_instance_bytes()` reports actual instance
+  transfers separately from selected workload and uniform writes.
+
+### Fixed
+
+- Refresh the lockfile entries for `owned_ttf_parser`, `pin-project-lite`
+  and the three `serde` packages to replace yanked patch releases.
+- Maximum-radius rounded fills share tangents without zero-area triangles.
+  Repeated particle draws can reuse the instance buffer. Both phases of
+  capped visibility selection apply the same boundary test.
+- Glyph batch recovery checks each retained ID and atlas rectangle. A forked
+  atlas missing a glyph or moving it fails with `RecoverySourceMismatch`.
+  Changing clip spans alone leaves identical GPU instances untouched.
+- Screen images, world images, batches and mapped geometry interpolate source
+  edges at pixel centers, then clamp inside the selected region. This fixes
+  uneven nearest-neighbor scaling, linear 1:1 sampling and MSAA diagonal seams.
+  Local sprite offsets preserve camera-relative placement at large coordinates.
+- Disjoint clips and extreme scalar indices no longer trigger integer overflow.
+  Clip intersections use logical bounds before a single absolute DPI rounding.
+- Coplanar 3D edges no longer show the hidden stroke. Camera basis checks reject
+  nearly parallel hints. Triangle degeneracy is invariant under cyclic ordering.
+  Normal transform errors name a source triangle when the vertex is referenced.
+- Direct target and polygon reads share texture accounting and alias rejection.
+  Direct scene drawing validates the streamed geometry once. Scalar maps keep
+  their planned lookup table through binding, and regional field writes track
+  extremum counts to avoid redundant full scans.
+- 3D pipeline creation is lazy. Layered rendering prepares base geometry once
+  for both resolutions. Scene recovery stages distinct stale resources.
+  Mapped updates upload only the contiguous changed span.
+
+### Migration
+
+- The [illustrated examples](DOCUMENTATION.md#17-examples) replace the old
+  interactive demos. The former `demo` ribbon benchmark now runs as
+  `dynamic_mesh_benchmark`. Automated native targets remain available by
+  their Cargo names under `examples/validation`. Use `--acceptance` for checks.
+  The dynamic ribbon, stellar remnant and cylinder benchmarks support
+  `--frames N` and count confirmed presents separately from skips and warmup.
+  The ribbon camera now limits zoom to keep the mesh inside the viewport.
+- Keep one Engine version and source throughout an application. The mapped
+  GPU APIs require `wgpu`. The standalone window example also uses `winit`
+  and `pollster` in the host's manifest.
+- Review pixel snapshots for atlas scaling and fractional clipping. Remove
+  manual half-texel compensation for the old center-to-center mapping.
+  Font-backed text retains its baseline and raster scale. Its transparent
+  border extends half a physical pixel farther on each side.
+- Recalculate tight CPU limits using `GlyphBatchBudget::RETAINED_BYTES_PER_GLYPH`
+  (includes four bytes for the ID) and `RETAINED_BYTES_PER_PLACEMENT`.
+  `WorldSprite2d` input includes a separate anchor. Retained CPU and GPU
+  slots remain 96 bytes each.
+- The default recovery poll now allows two seconds. Update exhaustive
+  `RendererInitError` matches for `RecoveryTimeout` and `RecoveryPoll`.
+  A timeout leaves the old identity installed. Device requests and driver
+  calls can still take additional time. Warm 3D again after recovery if needed.
+- `Camera3d::look_at` requires an absolute sine above `f32::EPSILON` between
+  the view direction and the up hint. Choose a stable alternative near poles.
+
 ## 0.6.1 - 2026-12-14
 
 ### Documentation

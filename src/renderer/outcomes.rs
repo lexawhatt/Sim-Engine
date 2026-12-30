@@ -31,7 +31,9 @@ pub struct RendererFrameMetrics {
     pub(super) preparation: Option<RendererPreparationMetrics>,
 }
 
-/// Non-overlapping CPU preparation stages for a heterogeneous composed frame.
+/// CPU preparation stages for composed frames and direct streaming scenes.
+/// Direct scenes include world and screen geometry drawn to the surface and
+/// ordinary scenes submitted directly to an offscreen target.
 ///
 /// All intervals are on the calling thread before uploads. They do not measure
 /// GPU work or presentation. `None` from [`RendererFrameMetrics::preparation`]
@@ -41,6 +43,7 @@ pub struct RendererFrameMetrics {
 pub struct RendererPreparationMetrics {
     pub(super) tessellation: Duration,
     pub(super) geometry_validation: Duration,
+    pub(super) streaming_geometry_checks: usize,
     pub(super) retained_draws: Duration,
     pub(super) other: Duration,
 }
@@ -56,6 +59,15 @@ impl RendererPreparationMetrics {
     /// Image/glyph placement validation is included in [`Self::retained_draws`].
     pub const fn geometry_validation(self) -> Duration {
         self.geometry_validation
+    }
+
+    /// Number of complete numeric checks of newly tessellated ordinary scenes.
+    ///
+    /// One direct streaming draw checks its geometry once. Composed draws sharing
+    /// an exact streaming proof do not repeat that check. Retained resources,
+    /// image placements and dynamic triangle meshes are excluded.
+    pub const fn streaming_geometry_checks(self) -> usize {
+        self.streaming_geometry_checks
     }
 
     /// Retained scene/image/glyph draw preparation excluding ordinary-scene
@@ -92,7 +104,8 @@ impl RendererFrameMetrics {
     /// For an ordinary streaming scene this is validation and tessellation.
     /// A heterogeneous [`FrameComposer`](crate::FrameComposer) frame also
     /// includes viewport and source validation, particle visibility selection,
-    /// scalar LUT generation, and preparation of retained image/glyph draws.
+    /// scalar LUT cache planning, and preparation of retained image/glyph draws.
+    /// Registration time, including scalar LUT generation, is excluded.
     pub fn tessellation(self) -> Duration {
         self.tessellation
     }
@@ -312,6 +325,10 @@ pub enum RendererInitError {
         /// Device maximum for either dimension.
         limit: u32,
     },
+    /// The previous queue did not finish within the wait and no loss was confirmed.
+    RecoveryTimeout,
+    /// The previous device rejected the queue wait.
+    RecoveryPoll(wgpu::PollError),
     /// The bounded previous-device quarantine is full.
     RecoveryLimitReached {
         /// Configured maximum number of quarantined logical devices.
@@ -350,6 +367,8 @@ impl fmt::Display for RendererInitError {
                 formatter,
                 "surface dimensions {width}x{height} exceed device limit {limit}"
             ),
+            Self::RecoveryTimeout => formatter.write_str("previous device queue wait timed out"),
+            Self::RecoveryPoll(error) => write!(formatter, "previous device poll failed: {error}"),
             Self::RecoveryLimitReached { limit } => write!(
                 formatter,
                 "device recovery limit reached with {limit} quarantined devices"

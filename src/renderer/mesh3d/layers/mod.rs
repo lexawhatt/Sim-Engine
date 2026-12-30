@@ -92,7 +92,7 @@ impl From<Mesh3dRenderError> for LayeredRenderError3d {
     }
 }
 
-fn validate_surface_modes(scene: &Scene3d) -> Result<(), LayeredRenderError3d> {
+pub(super) fn validate_surface_modes(scene: &Scene3d) -> Result<(), LayeredRenderError3d> {
     for instance in scene
         .instances()
         .iter()
@@ -269,6 +269,12 @@ impl WgpuRenderer {
     /// The output changes only after all three scene submissions succeed.
     /// `budgets[0]` applies to each base draw; `budgets[1]` to detail.
     /// Effects on the base never affect detail colors.
+    ///
+    /// Both base passes reuse the same surface preparation within this call.
+    /// The low report includes base geometry preflight. The native base report
+    /// includes its target and viewport checks. Detail has its own reusable
+    /// preparation storage, included in retained frame CPU bytes. All three
+    /// passes are validated before the first submission.
     pub fn render_layered_scene3d(
         &mut self,
         target: &LayeredTarget3d,
@@ -277,22 +283,19 @@ impl WgpuRenderer {
         camera: Camera3d,
         budgets: [Mesh3dRenderBudget; 2],
     ) -> Result<LayeredRenderReport3d, LayeredRenderError3d> {
-        let [base_budget, detail_budget] = budgets.map(|budget| budget.with_existing_depth(false));
-        validate_surface_modes(base)?;
-        validate_surface_modes(detail)?;
-        self.validate_scene3d_for_target(&target.low, base, camera, base_budget)?;
-        self.validate_scene3d_for_target(&target.base, base, camera, base_budget)?;
-        self.validate_scene3d_for_target(&target.detail, detail, camera, detail_budget)?;
-        let low =
-            self.render_scene3d_to_target_with_budget(&target.low, base, camera, base_budget)?;
-        let base =
-            self.render_scene3d_to_target_with_budget(&target.base, base, camera, base_budget)?;
-        let detail = self.render_scene3d_to_target_with_budget(
-            &target.detail,
-            detail,
-            camera,
-            detail_budget,
-        )?;
+        let report = self
+            .mesh3d_renderer
+            .get_mut(&self.device, self.config.format)
+            .render_layered_passes(
+                &self.device,
+                &self.queue,
+                &self.renderer_identity,
+                [&target.low, &target.base, &target.detail],
+                [base, detail],
+                camera,
+                budgets,
+                Some(&mut self.gpu_timing),
+            )?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -328,6 +331,6 @@ impl WgpuRenderer {
         }
         self.queue.submit([encoder.finish()]);
         target.output.color.mark_written();
-        Ok(LayeredRenderReport3d { low, base, detail })
+        Ok(report)
     }
 }

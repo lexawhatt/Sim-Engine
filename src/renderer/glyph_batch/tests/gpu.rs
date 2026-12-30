@@ -138,7 +138,7 @@ pub(in crate::renderer) fn verify_glyph_batches(
             recovery_device,
             recovery_queue,
             Arc::clone(&restored_identity),
-            &restored_atlas.image,
+            &restored_atlas,
             &batch
         ),
         Err(GlyphError::Image(ImageError::RecoverySourceMismatch))
@@ -149,7 +149,7 @@ pub(in crate::renderer) fn verify_glyph_batches(
         recovery_device,
         recovery_queue,
         restored_identity,
-        &restored_atlas.image,
+        &restored_atlas,
         &batch,
     )
     .unwrap();
@@ -167,10 +167,172 @@ pub(in crate::renderer) fn verify_glyph_batches(
     );
     verify_pixels(&pixels, format, 80);
 
+    verify_clip_compaction(device, queue, Arc::clone(&identity), &atlas, &run);
+    verify_forked_atlas(device, queue, recovery_device, recovery_queue);
     verify_budgets(device, queue, identity, &atlas, &run);
     eprintln!(
         "Glyph batch oracle: ordered half-alpha placements, fractional clips, HiDPI, MSAA x{samples}, capacity/identity/atomic update and device restoration passed"
     );
+}
+
+fn verify_forked_atlas(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    recovery_device: &wgpu::Device,
+    recovery_queue: &wgpu::Queue,
+) {
+    let left = ImageTexelRect::new(0, 0, 1, 1).unwrap();
+    let right = ImageTexelRect::new(1, 0, 1, 1).unwrap();
+    let original = GlyphAtlasEntry::new(GlyphId::new(7), left);
+    let moved = GlyphAtlasEntry::new(GlyphId::new(7), right);
+    let unrelated = GlyphAtlasEntry::new(GlyphId::new(8), left);
+    let extra = GlyphAtlasEntry::new(GlyphId::new(8), right);
+    let make = |device, queue, identity, entries| {
+        glyph::create_glyph_atlas_resources(
+            device,
+            queue,
+            identity,
+            2,
+            1,
+            vec![255, 0, 0, 255, 0, 0, 255, 255],
+            entries,
+            GlyphAtlasBudget::default(),
+        )
+        .unwrap()
+    };
+    let identity = Arc::new(());
+    let atlas = make(device, queue, Arc::clone(&identity), vec![original, extra]);
+    let mut batch = {
+        let run = make_run(device, queue, Arc::clone(&identity), &atlas);
+        create_resources(
+            device,
+            queue,
+            Arc::clone(&identity),
+            &atlas.image,
+            &[GlyphRunPlacement2d::new(
+                &run,
+                ImageBatchPlacement::default(),
+            )],
+            GlyphBatchBudget::default(),
+        )
+        .unwrap()
+    };
+    // Simulate copies restored while empty, then independently populated.
+    let restored_identity = Arc::new(());
+    let restore = |batch: &GlyphBatch2d, entries| {
+        let mut fork = make(
+            recovery_device,
+            recovery_queue,
+            Arc::clone(&restored_identity),
+            entries,
+        );
+        fork.image.recovery_identity = Arc::clone(&atlas.image.recovery_identity);
+        restore_resources(
+            recovery_device,
+            recovery_queue,
+            Arc::clone(&restored_identity),
+            &fork,
+            batch,
+        )
+    };
+    for entries in [vec![unrelated], vec![moved]] {
+        assert!(matches!(
+            restore(&batch, entries),
+            Err(GlyphError::Image(ImageError::RecoverySourceMismatch))
+        ));
+    }
+    for entries in [vec![original], vec![original, extra]] {
+        let restored = restore(&batch, entries).unwrap();
+        assert_eq!(restored.batch.sprites(), batch.batch.sprites());
+    }
+    // A subsequent update replaces per-sprite recovery requirements, including
+    // when all temporary source runs have been dropped by the time we restore.
+    {
+        let mut run = make_run(device, queue, identity, &atlas);
+        let replacement =
+            PositionedGlyph2d::new(extra.glyph(), run.glyphs()[0].destination(), Color::WHITE)
+                .unwrap();
+        glyph::update_glyph_run_resources(device, queue, &atlas, &mut run, &[replacement]).unwrap();
+        update_resources(
+            device,
+            queue,
+            &atlas.image,
+            &mut batch,
+            &[GlyphRunPlacement2d::new(
+                &run,
+                ImageBatchPlacement::default(),
+            )],
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        restore(&batch, vec![original]),
+        Err(GlyphError::Image(ImageError::RecoverySourceMismatch))
+    ));
+    assert!(restore(&batch, vec![extra]).is_ok());
+}
+
+fn verify_clip_compaction(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    identity: Arc<()>,
+    atlas: &GlyphAtlas2d,
+    run: &GlyphRun2d,
+) {
+    let entry = GlyphRunPlacement2d::new(run, ImageBatchPlacement::default());
+    let clipped = entry.with_clip(
+        ScreenClipRect::new(
+            LogicalScreenPosition::new(1.0, 1.0),
+            LogicalScreenPosition::new(2.0, 2.0),
+        )
+        .unwrap(),
+    );
+    let budget = GlyphBatchBudget::new(
+        3,
+        3,
+        3 * GlyphBatchBudget::RETAINED_BYTES_PER_GLYPH
+            + GlyphBatchBudget::RETAINED_BYTES_PER_PLACEMENT,
+    )
+    .unwrap();
+    let mut batch =
+        create_resources(device, queue, identity, &atlas.image, &[entry; 3], budget).unwrap();
+    assert_eq!(batch.recovery_memory_bytes(), budget.max_retained_bytes());
+    let buffer = batch.batch.instance_buffer.clone();
+    update_resources(device, queue, &atlas.image, &mut batch, &[entry; 2]).unwrap();
+    let old_cpu = batch.recovery_memory_bytes();
+    let submissions = crate::renderer::standalone_upload_submissions();
+    let result =
+        update_resources(device, queue, &atlas.image, &mut batch, &[entry, clipped]).unwrap();
+    assert_eq!(
+        crate::renderer::standalone_upload_submissions(),
+        submissions
+    );
+    assert_eq!(result.draw_count(), 2);
+    assert_eq!(result.instances().uploaded_instance_bytes(), 0);
+    assert!(!result.instances().replaced_instance_buffer());
+    assert_eq!(buffer, batch.batch.instance_buffer);
+    assert!(result.retained_bytes() < old_cpu);
+    assert!(result.peak_retained_bytes() > old_cpu);
+    // A rejected third instance cannot damage the compacted snapshot.
+    assert!(
+        update_resources(
+            device,
+            queue,
+            &atlas.image,
+            &mut batch,
+            &[entry, clipped, entry]
+        )
+        .is_err()
+    );
+    assert_eq!(batch.draw_count(), 2);
+    assert_eq!(batch.glyph_count(), 2);
+    assert_eq!(batch.recovery_memory_bytes(), result.retained_bytes());
+    // Spare clip capacity must not block a later update that fits exactly.
+    update_resources(device, queue, &atlas.image, &mut batch, &[entry; 3]).unwrap();
+    assert_eq!(batch.glyph_count(), 3);
+    assert_eq!(batch.draw_count(), 1);
+    assert_eq!(batch.recovery_memory_bytes(), budget.max_retained_bytes());
+    assert_eq!(buffer, batch.batch.instance_buffer);
 }
 
 fn verify_update_scan_rejections(
@@ -311,7 +473,10 @@ fn verify_budgets(
     assert_eq!(batch.draw_count(), 1);
     assert!(report.instances().uploaded_instance_bytes() > 0);
     assert!(report.retained_bytes() <= budget.max_retained_bytes());
-    assert!(report.peak_retained_bytes() >= old_cpu);
+    assert_eq!(
+        report.peak_retained_bytes(),
+        old_cpu + 3 * GlyphBatchBudget::RETAINED_BYTES_PER_GLYPH,
+    );
     let buffer = batch.batch.instance_buffer.clone();
     let old_sprites = batch.batch.sprites().to_vec();
     let old_spans = batch.spans.clone();

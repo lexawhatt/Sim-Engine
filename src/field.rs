@@ -2,6 +2,16 @@ use std::{error::Error, fmt};
 
 use crate::Color;
 
+/// Scalar-field sampling mode used by heatmap rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScalarFieldSampling {
+    /// Select one exact source texel for each output fragment.
+    #[default]
+    Nearest,
+    /// Bilinearly interpolate neighboring source texels in shader math.
+    Linear,
+}
+
 /// A finite, rectangular scalar grid for dense simulation data.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScalarField {
@@ -104,8 +114,10 @@ impl ScalarField {
         &self.values
     }
 
-    #[cfg(feature = "wgpu")]
-    pub(crate) fn value_allocation_bytes(&self) -> usize {
+    /// Reserved bytes in the row-major value buffer, including spare capacity.
+    /// Cloning the field copies its values. Share an immutable field via
+    /// `std::sync::Arc` when multiple CPU snapshots need the same grid.
+    pub fn value_allocation_bytes(&self) -> usize {
         self.values
             .capacity()
             .saturating_mul(std::mem::size_of::<f32>())
@@ -192,7 +204,11 @@ impl ScalarField {
     }
 
     fn index(&self, x: usize, y: usize) -> Option<usize> {
-        (x < self.width && y < self.height).then_some(y * self.width + x)
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        // Construction checked width * height, so this address fits.
+        Some(y * self.width + x)
     }
 }
 
@@ -409,6 +425,19 @@ impl Error for ColorMapError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extreme_indices_are_rejected_before_address_arithmetic() {
+        let mut field = ScalarField::filled(2, 1, 5.0).unwrap();
+        for (x, y) in [(0, usize::MAX), (usize::MAX, 0), (usize::MAX, usize::MAX)] {
+            assert_eq!(field.value_at(x, y), None);
+            assert_eq!(
+                field.set(x, y, 1.0),
+                Err(ScalarFieldError::OutOfBounds { x, y })
+            );
+            assert_eq!(field.values(), &[5.0, 5.0]);
+        }
+    }
 
     #[test]
     fn scalar_field_validates_shape_finiteness_and_updates() {

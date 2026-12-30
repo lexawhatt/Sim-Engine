@@ -665,6 +665,14 @@ fn binding_description<'a>(item: &'a ReadyItem<'_>) -> Option<(BindingKeyRef<'a>
         ReadyItem::Particle { camera_uniform, .. } => {
             Some((BindingKeyRef::Camera, bytemuck::bytes_of(camera_uniform)))
         }
+        ReadyItem::Mapped { draw, uniform, .. } => Some((
+            BindingKeyRef::Image {
+                identity: draw.texture.identity(),
+                sampling: draw.sampling,
+                texture_bytes: draw.texture.bytes(),
+            },
+            bytemuck::bytes_of(uniform),
+        )),
         ReadyItem::Image {
             image,
             uniform,

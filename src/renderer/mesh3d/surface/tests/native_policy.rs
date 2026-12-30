@@ -175,16 +175,15 @@ pub(in crate::renderer::mesh3d) fn assert_gpu_native_surface_policy(
                 }
             }
             if reverse && eye_z == 11.001 {
-                renderer
-                    .preflight_scene3d(
-                        device,
-                        &identity,
-                        &target,
-                        &scene,
-                        camera,
-                        Mesh3dRenderBudget::default(),
-                    )
-                    .unwrap();
+                Mesh3dRenderer::preflight_scene3d(
+                    device,
+                    &identity,
+                    &target,
+                    &scene,
+                    camera,
+                    Mesh3dRenderBudget::default(),
+                )
+                .unwrap();
             } else {
                 let error = renderer
                     .render_scene3d(

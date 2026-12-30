@@ -1,17 +1,16 @@
 use super::{
-    FrameComposer, FrameComposerError, FrameItem, FramePassOptions, FrameReport, FrameSourceKind,
-    FrameSourceStatistics, FrameStatistics, RetainedResourceAccounting, RetainedResourceKey,
-    ScalarLutPlan, account_new_retained_resources, retained_arc_key, retained_key,
-    scalar_lut_counts_with_inserted, validate_frame_budget,
+    FrameComposer, FrameComposerError, FrameItem, FramePassOptions, FramePayload, FrameReport,
+    FrameSourceKind, FrameSourceStatistics, FrameStatistics, ResourceClass,
+    RetainedResourceAccounting, RetainedResourceKey, ScalarLutPlan, account_new_retained_resources,
+    retained_arc_key, retained_key, scalar_lut_counts_with_inserted, validate_frame_budget,
 };
 use crate::renderer::{
-    BlendMode, COLOR_MAP_LUT_SIZE, Camera2d, CameraUniform, Color, ColorMap, CompositeUniform,
-    DynamicGpu, DynamicMesh2d, GlyphAtlas2d, GlyphBatch2d, GlyphRun2d, HeatmapUniform, Image2d,
-    ImageBatch2d, ImageBatchPlacement, ImageSampling, ImageTexelRect, ImageUniform,
-    ParticleField2d, ParticleGpu, PreparedDrawBatch, PreparedScene, PreparedScreenScene, Rect,
-    RenderTarget2d, ScalarFieldSampling, ScalarFieldTexture, Scene, ScreenScene, Vertex,
-    color_map_lut, prepared_scene_belongs_to, scalar_normalization_is_portable,
-    scalar_value_range_extent,
+    BlendMode, COLOR_MAP_LUT_SIZE, Camera2d, CameraUniform, Color, ColorMap, DynamicGpu,
+    DynamicMesh2d, GlyphAtlas2d, GlyphBatch2d, GlyphRun2d, HeatmapUniform, Image2d, ImageBatch2d,
+    ImageBatchPlacement, ImageSampling, ImageTexelRect, ImageUniform, ParticleField2d, ParticleGpu,
+    PreparedDrawBatch, PreparedScene, PreparedScreenScene, Rect, RenderTarget2d,
+    ScalarFieldSampling, ScalarFieldTexture, Scene, ScreenScene, Vertex, color_map_lut,
+    prepared_scene_belongs_to, scalar_normalization_is_portable, scalar_value_range_extent,
 };
 
 impl<'frame> FrameComposer<'frame> {
@@ -41,17 +40,16 @@ impl<'frame> FrameComposer<'frame> {
         };
         self.push_accounted_item(
             &[RetainedResourceAccounting::new(
-                retained_key(scene, 1),
+                retained_key(scene, ResourceClass::Scene),
                 scene.allocation_bytes(),
                 0,
                 0,
             )],
             work,
-            FrameItem::Scene {
-                scene,
-                camera,
+            FrameItem {
                 options,
                 insertion: self.next_insertion,
+                payload: FramePayload::Scene { scene, camera },
             },
         )
     }
@@ -81,16 +79,16 @@ impl<'frame> FrameComposer<'frame> {
         };
         self.push_accounted_item(
             &[RetainedResourceAccounting::new(
-                retained_key(scene, 2),
+                retained_key(scene, ResourceClass::ScreenScene),
                 scene.allocation_bytes(),
                 0,
                 0,
             )],
             work,
-            FrameItem::ScreenScene {
-                scene,
+            FrameItem {
                 options,
                 insertion: self.next_insertion,
+                payload: FramePayload::ScreenScene { scene },
             },
         )
     }
@@ -124,7 +122,7 @@ impl<'frame> FrameComposer<'frame> {
         self.push_accounted_item(
             &[
                 RetainedResourceAccounting::new(
-                    retained_arc_key(&scene.vertices, 13),
+                    retained_arc_key(&scene.vertices, ResourceClass::PreparedVertices),
                     scene
                         .vertices
                         .capacity()
@@ -133,7 +131,7 @@ impl<'frame> FrameComposer<'frame> {
                     0,
                 ),
                 RetainedResourceAccounting::new(
-                    retained_arc_key(&scene.vertex_buffer, 3),
+                    retained_arc_key(&scene.vertex_buffer, ResourceClass::PreparedBuffer),
                     0,
                     scene
                         .vertex_count
@@ -142,7 +140,7 @@ impl<'frame> FrameComposer<'frame> {
                     0,
                 ),
                 RetainedResourceAccounting::new(
-                    retained_key(&scene.draw_batches, 14),
+                    retained_key(&scene.draw_batches, ResourceClass::PreparedBatches),
                     scene
                         .draw_batches
                         .capacity()
@@ -152,11 +150,10 @@ impl<'frame> FrameComposer<'frame> {
                 ),
             ],
             work,
-            FrameItem::Prepared {
-                scene,
-                camera,
+            FrameItem {
                 options,
                 insertion: self.next_insertion,
+                payload: FramePayload::Prepared { scene, camera },
             },
         )
     }
@@ -192,7 +189,7 @@ impl<'frame> FrameComposer<'frame> {
         self.push_accounted_item(
             &[
                 RetainedResourceAccounting::new(
-                    retained_arc_key(&scene.scene.vertices, 13),
+                    retained_arc_key(&scene.scene.vertices, ResourceClass::PreparedVertices),
                     scene
                         .scene
                         .vertices
@@ -202,7 +199,7 @@ impl<'frame> FrameComposer<'frame> {
                     0,
                 ),
                 RetainedResourceAccounting::new(
-                    retained_arc_key(&scene.scene.vertex_buffer, 3),
+                    retained_arc_key(&scene.scene.vertex_buffer, ResourceClass::PreparedBuffer),
                     0,
                     scene
                         .scene
@@ -212,7 +209,7 @@ impl<'frame> FrameComposer<'frame> {
                     0,
                 ),
                 RetainedResourceAccounting::new(
-                    retained_key(&scene.scene.draw_batches, 14),
+                    retained_key(&scene.scene.draw_batches, ResourceClass::PreparedBatches),
                     scene
                         .scene
                         .draw_batches
@@ -223,10 +220,10 @@ impl<'frame> FrameComposer<'frame> {
                 ),
             ],
             work,
-            FrameItem::PreparedScreen {
-                scene,
+            FrameItem {
                 options,
                 insertion: self.next_insertion,
+                payload: FramePayload::PreparedScreen { scene },
             },
         )
     }
@@ -264,18 +261,17 @@ impl<'frame> FrameComposer<'frame> {
         };
         self.push_accounted_item(
             &[RetainedResourceAccounting::new(
-                retained_arc_key(&mesh.vertex_buffer, 4),
+                retained_arc_key(&mesh.vertex_buffer, ResourceClass::DynamicBuffer),
                 mesh.recovery_memory_bytes(),
                 mesh.vertex_capacity
                     .saturating_mul(std::mem::size_of::<DynamicGpu>()),
                 0,
             )],
             work,
-            FrameItem::Dynamic {
-                mesh,
-                camera,
+            FrameItem {
                 options,
                 insertion: self.next_insertion,
+                payload: FramePayload::Dynamic { mesh, camera },
             },
         )
     }
@@ -292,14 +288,30 @@ impl<'frame> FrameComposer<'frame> {
                 source: FrameSourceKind::ParticleField,
             });
         }
-        let candidate_count = field
-            .instances
-            .len()
-            .min(field.budget.max_visibility_checks_per_frame)
-            .min(field.budget.instance_limit());
+        // The exclusive field borrow protects an already uploaded selection
+        // through submission. A miss still reserves the conservative maximum.
+        let viewport = options
+            .viewport()
+            .map(|region| region.viewport())
+            .or_else(|| self.renderer.logical_viewport().ok());
+        let cached = viewport.and_then(|viewport| {
+            field.uploaded_particle_count(CameraUniform::new(camera, viewport)?, viewport)
+        });
+        let candidate_count = cached.unwrap_or_else(|| {
+            field
+                .instances
+                .len()
+                .min(field.budget.max_visibility_checks_per_frame)
+                .min(field.budget.instance_limit())
+        });
+        let upload_bytes = if cached.is_some() {
+            0
+        } else {
+            candidate_count.saturating_mul(std::mem::size_of::<ParticleGpu>())
+        };
         self.push_accounted_item(
             &[RetainedResourceAccounting::new(
-                retained_arc_key(&field.instance_buffer, 5),
+                retained_arc_key(&field.instance_buffer, ResourceClass::ParticleBuffer),
                 field.cpu_allocation_bytes(),
                 field.gpu_allocation_bytes(),
                 0,
@@ -310,22 +322,18 @@ impl<'frame> FrameComposer<'frame> {
                 vertex_count: candidate_count.saturating_mul(6),
                 streaming_vertex_count: candidate_count.saturating_mul(6),
                 reused_vertex_count: 0,
-                upload_bytes: candidate_count
-                    .saturating_mul(std::mem::size_of::<ParticleGpu>())
-                    .saturating_add(std::mem::size_of::<CameraUniform>()),
-                streaming_upload_bytes: candidate_count
-                    .saturating_mul(std::mem::size_of::<ParticleGpu>()),
+                upload_bytes: upload_bytes.saturating_add(std::mem::size_of::<CameraUniform>()),
+                streaming_upload_bytes: upload_bytes,
                 texture_bytes: 0,
                 retained_cpu_bytes: 0,
                 retained_buffer_bytes: 0,
                 draw_calls: usize::from(candidate_count > 0),
                 source_counts: FrameSourceStatistics::single(FrameSourceKind::ParticleField),
             },
-            FrameItem::Particle {
-                field,
-                camera,
+            FrameItem {
                 options,
                 insertion: self.next_insertion,
+                payload: FramePayload::Particle { field, camera },
             },
         )
     }
@@ -381,13 +389,13 @@ impl<'frame> FrameComposer<'frame> {
         self.push_accounted_item(
             &[
                 RetainedResourceAccounting::new(
-                    retained_key(&texture.texture, 6),
+                    retained_key(&texture.texture, ResourceClass::ScalarTexture),
                     texture.recovery_memory_bytes(),
                     0,
                     texture.gpu_allocation_bytes(),
                 ),
                 RetainedResourceAccounting::new(
-                    retained_key(color_map, 15),
+                    retained_key(color_map, ResourceClass::ColorMap),
                     color_map.allocation_bytes(),
                     0,
                     0,
@@ -408,15 +416,16 @@ impl<'frame> FrameComposer<'frame> {
                 draw_calls: 1,
                 source_counts: FrameSourceStatistics::single(FrameSourceKind::ScalarField),
             },
-            FrameItem::Scalar {
-                texture,
-                color_map,
-                minimum,
-                maximum,
-                value_extent,
-                sampling,
+            FrameItem {
                 options,
                 insertion: self.next_insertion,
+                payload: FramePayload::Scalar {
+                    texture,
+                    minimum,
+                    maximum,
+                    value_extent,
+                    sampling,
+                },
             },
         )?;
         self.scalar_luts.insert(insertion, scalar_lut);
@@ -451,7 +460,7 @@ impl<'frame> FrameComposer<'frame> {
         }
         self.push_accounted_item(
             &[RetainedResourceAccounting::new(
-                retained_arc_key(&image.resource_identity, 7),
+                retained_arc_key(&image.resource_identity, ResourceClass::Image),
                 image.recovery_memory_bytes(),
                 0,
                 image.gpu_allocation_bytes(),
@@ -470,13 +479,15 @@ impl<'frame> FrameComposer<'frame> {
                 draw_calls: 1,
                 source_counts: FrameSourceStatistics::single(FrameSourceKind::Image),
             },
-            FrameItem::Image {
-                image,
-                source,
-                tint,
-                sampling,
+            FrameItem {
                 options,
                 insertion: self.next_insertion,
+                payload: FramePayload::Image {
+                    image,
+                    source,
+                    tint,
+                    sampling,
+                },
             },
         )
     }
@@ -524,7 +535,7 @@ impl<'frame> FrameComposer<'frame> {
         }
         self.push_accounted_item(
             &[RetainedResourceAccounting::new(
-                retained_arc_key(&image.resource_identity, 7),
+                retained_arc_key(&image.resource_identity, ResourceClass::Image),
                 image.recovery_memory_bytes(),
                 0,
                 image.gpu_allocation_bytes(),
@@ -543,16 +554,18 @@ impl<'frame> FrameComposer<'frame> {
                 draw_calls: 1,
                 source_counts: FrameSourceStatistics::single(FrameSourceKind::Image),
             },
-            FrameItem::WorldImage {
-                image,
-                source,
-                rectangle,
-                depth,
-                camera,
-                tint,
-                sampling,
+            FrameItem {
                 options,
                 insertion: self.next_insertion,
+                payload: FramePayload::WorldImage {
+                    image,
+                    source,
+                    rectangle,
+                    depth,
+                    camera,
+                    tint,
+                    sampling,
+                },
             },
         )
     }
@@ -645,13 +658,13 @@ impl<'frame> FrameComposer<'frame> {
         self.push_accounted_item(
             &[
                 RetainedResourceAccounting::new(
-                    retained_arc_key(&image.resource_identity, 7),
+                    retained_arc_key(&image.resource_identity, ResourceClass::Image),
                     image.recovery_memory_bytes(),
                     0,
                     image.gpu_allocation_bytes(),
                 ),
                 RetainedResourceAccounting::new(
-                    retained_key(atlas, 9),
+                    retained_key(atlas, ResourceClass::GlyphAtlas),
                     atlas
                         .recovery_memory_bytes()
                         .saturating_sub(image.recovery_memory_bytes()),
@@ -659,7 +672,7 @@ impl<'frame> FrameComposer<'frame> {
                     0,
                 ),
                 RetainedResourceAccounting::new(
-                    retained_key(run, 10),
+                    retained_key(run, ResourceClass::GlyphRun),
                     run.recovery_memory_bytes(),
                     run.gpu_allocation_bytes(),
                     0,
@@ -679,14 +692,16 @@ impl<'frame> FrameComposer<'frame> {
                 draw_calls: usize::from(batch.sprite_count() > 0),
                 source_counts: FrameSourceStatistics::single(FrameSourceKind::Glyph),
             },
-            FrameItem::ImageBatch {
-                image,
-                batch,
-                spans: None,
-                placement,
-                sampling,
+            FrameItem {
                 options,
                 insertion: self.next_insertion,
+                payload: FramePayload::ImageBatch {
+                    image,
+                    batch,
+                    spans: None,
+                    placement,
+                    sampling,
+                },
             },
         )
     }
@@ -720,13 +735,13 @@ impl<'frame> FrameComposer<'frame> {
         self.push_accounted_item(
             &[
                 RetainedResourceAccounting::new(
-                    retained_arc_key(&image.resource_identity, 7),
+                    retained_arc_key(&image.resource_identity, ResourceClass::Image),
                     image.recovery_memory_bytes(),
                     0,
                     image.gpu_allocation_bytes(),
                 ),
                 RetainedResourceAccounting::new(
-                    retained_key(atlas, 9),
+                    retained_key(atlas, ResourceClass::GlyphAtlas),
                     atlas
                         .recovery_memory_bytes()
                         .saturating_sub(image.recovery_memory_bytes()),
@@ -734,7 +749,7 @@ impl<'frame> FrameComposer<'frame> {
                     0,
                 ),
                 RetainedResourceAccounting::new(
-                    retained_key(batch, 18),
+                    retained_key(batch, ResourceClass::GlyphBatch),
                     batch.recovery_memory_bytes(),
                     batch.gpu_allocation_bytes(),
                     0,
@@ -754,14 +769,16 @@ impl<'frame> FrameComposer<'frame> {
                 draw_calls: batch.draw_count(),
                 source_counts: FrameSourceStatistics::single(FrameSourceKind::Glyph),
             },
-            FrameItem::ImageBatch {
-                image,
-                batch: &batch.batch,
-                spans: Some(&batch.spans),
-                placement: ImageBatchPlacement::default(),
-                sampling,
+            FrameItem {
                 options,
                 insertion: self.next_insertion,
+                payload: FramePayload::ImageBatch {
+                    image,
+                    batch: &batch.batch,
+                    spans: Some(&batch.spans),
+                    placement: ImageBatchPlacement::default(),
+                    sampling,
+                },
             },
         )
     }
@@ -779,13 +796,13 @@ impl<'frame> FrameComposer<'frame> {
         self.push_accounted_item(
             &[
                 RetainedResourceAccounting::new(
-                    retained_arc_key(&image.resource_identity, 7),
+                    retained_arc_key(&image.resource_identity, ResourceClass::Image),
                     image.recovery_memory_bytes(),
                     0,
                     image.gpu_allocation_bytes(),
                 ),
                 RetainedResourceAccounting::new(
-                    retained_key(batch, 8),
+                    retained_key(batch, ResourceClass::ImageBatch),
                     batch.recovery_memory_bytes(),
                     batch.gpu_allocation_bytes(),
                     0,
@@ -805,14 +822,16 @@ impl<'frame> FrameComposer<'frame> {
                 draw_calls: usize::from(batch.sprite_count() > 0),
                 source_counts: FrameSourceStatistics::single(source),
             },
-            FrameItem::ImageBatch {
-                image,
-                batch,
-                spans: None,
-                placement,
-                sampling,
+            FrameItem {
                 options,
                 insertion: self.next_insertion,
+                payload: FramePayload::ImageBatch {
+                    image,
+                    batch,
+                    spans: None,
+                    placement,
+                    sampling,
+                },
             },
         )
     }
@@ -834,32 +853,17 @@ impl<'frame> FrameComposer<'frame> {
             return Err(FrameComposerError::InvalidOpacity);
         }
         self.push_accounted_item(
-            &[RetainedResourceAccounting::new(
-                retained_arc_key(&target.resource_identity, 11),
-                0,
-                0,
-                target.allocation_bytes,
-            )],
-            FrameStatistics {
-                pass_count: 1,
-                command_count: 1,
-                vertex_count: 6,
-                streaming_vertex_count: 0,
-                reused_vertex_count: 0,
-                upload_bytes: std::mem::size_of::<CompositeUniform>(),
-                streaming_upload_bytes: 0,
-                texture_bytes: 0,
-                retained_cpu_bytes: 0,
-                retained_buffer_bytes: 0,
-                draw_calls: 1,
-                source_counts: FrameSourceStatistics::single(FrameSourceKind::RenderTarget),
-            },
-            FrameItem::Target {
-                target,
-                blend_mode,
-                opacity,
+            &[super::mapped::Texture::Target(target).accounting()],
+            super::target_work(),
+            FrameItem {
                 options,
                 insertion: self.next_insertion,
+                payload: FramePayload::Target {
+                    target,
+                    blend_mode,
+                    opacity,
+                    prepared: None,
+                },
             },
         )
     }

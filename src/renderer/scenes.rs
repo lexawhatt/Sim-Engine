@@ -1,17 +1,119 @@
 //! Ordinary and prepared scene drawing through the shared geometry pipeline.
 
 use super::{
-    Arc, Camera2d, CameraUniform, Color, Duration, GeometryExtents, GeometryValidationCache,
+    Arc, Camera2d, CameraUniform, Color, Duration, DynamicMesh2d, GeometryExtents,
     GeometryValidationSource, Instant, LogicalViewport, LogicalViewportRegion, PhysicalPerLogical,
     PreparedDrawBatch, PreparedScene, PreparedSceneError, PreparedSceneRenderError,
     PreparedScreenScene, RenderReport, RenderStatus, RenderTarget2d, RenderTargetError,
-    RenderTargetLoad, RendererFrameError, RendererSurfaceStatus, Scene, ScissorRect, ScreenScene,
-    TessellationStats, Vec2, Vertex, WgpuRenderer, buffer_capacity_fits, create_vertex_buffer,
-    dynamic_vertex_capacity, geometry_is_safe_for, geometry_is_safe_for_cached,
-    logical_viewport_scissor, offset_scissor, premultiplied_wgpu_color, prepare_scene_resources,
-    prepared_scene_belongs_to, render_report, restore_prepared_scene_resources,
-    scene_estimate_fits_streaming_device, screen_camera, screen_clip_to_scissor, tessellate_scene,
+    RenderTargetLoad, RendererFrameError, RendererFrameMetrics, RendererPreparationMetrics, Scene,
+    ScissorRect, ScreenScene, TessellationStats, Vec2, Vertex, WgpuRenderer, buffer_capacity_fits,
+    create_vertex_buffer, dynamic_vertex_capacity, geometry_is_safe_for,
+    initialization::SurfaceAcquisition, logical_viewport_scissor, premultiplied_wgpu_color,
+    prepare_scene_resources, prepared_scene_belongs_to, render_report,
+    restore_prepared_scene_resources, scene_estimate_fits_streaming_device, screen_camera,
+    tessellate_scene,
 };
+
+/// Computed once per direct draw and used unchanged for proof, upload and clipping.
+struct SceneProjection {
+    viewport: LogicalViewport,
+    origin: Vec2,
+    scale: f32,
+    scissor: ScissorRect,
+    camera_uniform: CameraUniform,
+}
+
+impl SceneProjection {
+    fn new(
+        camera: Camera2d,
+        target: LogicalViewport,
+        region: Option<LogicalViewportRegion>,
+        scale: f32,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, RendererFrameError> {
+        let (viewport, origin) = match region {
+            Some(region) => (region.viewport(), region.origin().to_vec2()),
+            None => (target, Vec2::ZERO),
+        };
+        let max = origin + viewport.size();
+        if !origin.is_finite()
+            || !max.is_finite()
+            || origin.x < 0.0
+            || origin.y < 0.0
+            || max.x > target.width()
+            || max.y > target.height()
+        {
+            return Err(RendererFrameError::InvalidViewport);
+        }
+        let scissor = logical_viewport_scissor(origin, viewport, scale, width, height)
+            .ok_or(RendererFrameError::InvalidViewport)?;
+        let camera_uniform = CameraUniform::new_in_region(camera, viewport, origin, target)
+            .ok_or(RendererFrameError::InvalidGeometryTransform)?;
+        Ok(Self {
+            viewport,
+            origin,
+            scale,
+            scissor,
+            camera_uniform,
+        })
+    }
+
+    fn draw_batches(&self, pass: &mut wgpu::RenderPass<'_>, batches: &[PreparedDrawBatch]) {
+        for batch in batches {
+            let scissor = match batch.screen_clip {
+                Some(clip) => {
+                    let Some(scissor) =
+                        self.scissor
+                            .clipped(self.origin, self.viewport, self.scale, clip)
+                    else {
+                        continue;
+                    };
+                    scissor
+                }
+                None => self.scissor,
+            };
+            pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
+            pass.draw(batch.vertex_range.clone(), 0..1);
+        }
+    }
+}
+
+// A stream stays in the renderer's scratch buffers until submission. Retained
+// sources borrow their own buffers and carry no pending vertex upload.
+enum ValidatedGeometry<'a> {
+    Streaming(&'a TessellationStats, &'a RendererPreparationMetrics),
+    Prepared(&'a PreparedScene),
+    Dynamic(&'a DynamicMesh2d),
+}
+
+pub(super) fn tessellate_and_validate(
+    scene: &Scene,
+    camera_uniform: CameraUniform,
+    vertices: &mut Vec<Vertex>,
+    batches: &mut Vec<PreparedDrawBatch>,
+    preparation: &mut RendererPreparationMetrics,
+) -> Result<TessellationStats, RendererFrameError> {
+    let start = vertices.len();
+    let generation = Instant::now();
+    let stats = tessellate_scene(scene, vertices, batches)?;
+    preparation.tessellation += generation.elapsed();
+
+    let validation = Instant::now();
+    let appended = &vertices[start..];
+    let safe = geometry_is_safe_for(
+        GeometryExtents::from_vertices(appended),
+        GeometryValidationSource::Tessellated(appended),
+        camera_uniform,
+    );
+    preparation.geometry_validation += validation.elapsed();
+    preparation.streaming_geometry_checks += 1;
+    if !safe {
+        vertices.truncate(start);
+        return Err(RendererFrameError::InvalidGeometryTransform);
+    }
+    Ok(stats)
+}
 
 impl WgpuRenderer {
     /// Draws a retained analytic screen batch into a single-sample color target.
@@ -82,10 +184,10 @@ impl WgpuRenderer {
 
     /// Draws a scene and returns a CPU-side timing breakdown.
     ///
-    /// Metrics separate tessellation, buffer upload, surface acquisition, and
-    /// encode/submit/present dispatch. They do not measure GPU completion or the
-    /// monitor scanout timestamp. Use this for diagnostics; [`WgpuRenderer::render`]
-    /// is the simpler equivalent when stage timings are not needed.
+    /// [`RendererFrameMetrics::preparation`] separates tessellation from numeric
+    /// validation. Buffer upload, surface acquisition and presentation dispatch
+    /// are timed separately. These durations exclude GPU completion and monitor
+    /// scanout. Use [`WgpuRenderer::render`] when only status is needed.
     pub fn render_with_metrics(
         &mut self,
         scene: &Scene,
@@ -97,7 +199,8 @@ impl WgpuRenderer {
     /// Draws a world scene through a camera into one bounded logical viewport.
     ///
     /// Scene-local clips are interpreted relative to the viewport and are
-    /// intersected with its physical bounds. The surface outside the viewport
+    /// intersected in logical space before the absolute edges are rounded
+    /// outward to physical pixels. The surface outside the viewport
     /// is cleared but receives no scene geometry.
     pub fn render_scene_in_viewport(
         &mut self,
@@ -149,60 +252,18 @@ impl WgpuRenderer {
             target.height() as f32 / scale,
         )
         .map_err(|_| RenderTargetError::Frame(RendererFrameError::InvalidViewport))?;
-        let (local_viewport, origin) = match viewport {
-            Some(region) => (region.viewport(), region.origin().to_vec2()),
-            None => (target_viewport, Vec2::ZERO),
-        };
-        let max = origin + local_viewport.size();
-        if !max.is_finite()
-            || origin.x < 0.0
-            || origin.y < 0.0
-            || max.x > target_viewport.width()
-            || max.y > target_viewport.height()
-        {
-            return Err(RenderTargetError::Frame(
-                RendererFrameError::InvalidViewport,
-            ));
-        }
-        let target_scissor = logical_viewport_scissor(
-            origin,
-            local_viewport,
+        let projection = SceneProjection::new(
+            *camera,
+            target_viewport,
+            viewport,
             scale,
             target.width(),
             target.height(),
         )
-        .ok_or(RenderTargetError::Frame(
-            RendererFrameError::InvalidViewport,
-        ))?;
-        let camera_uniform =
-            CameraUniform::new_in_region(*camera, local_viewport, origin, target_viewport).ok_or(
-                RenderTargetError::Frame(RendererFrameError::InvalidGeometryTransform),
-            )?;
-
-        let tessellation_started_at = Instant::now();
-        if !scene_estimate_fits_streaming_device(scene, &self.device, 0, self.vertex_capacity) {
-            return Err(RenderTargetError::Frame(
-                RendererFrameError::GeometryCapacityTooLarge,
-            ));
-        }
-        self.vertices.clear();
-        self.draw_batches.clear();
-        let tessellation_stats =
-            tessellate_scene(scene, &mut self.vertices, &mut self.draw_batches)
-                .map_err(RendererFrameError::from)
-                .map_err(RenderTargetError::Frame)?;
-        let tessellation = tessellation_started_at.elapsed();
-
-        let extents = GeometryExtents::from_vertices(&self.vertices);
-        if !geometry_is_safe_for(
-            extents,
-            GeometryValidationSource::Tessellated(&self.vertices),
-            camera_uniform,
-        ) {
-            return Err(RenderTargetError::Frame(
-                RendererFrameError::InvalidGeometryTransform,
-            ));
-        }
+        .map_err(RenderTargetError::Frame)?;
+        let (tessellation_stats, preparation) = self
+            .prepare_direct_scene(scene, &projection, frame_started_at)
+            .map_err(RenderTargetError::Frame)?;
         let upload_started_at = Instant::now();
         self.ensure_vertex_capacity(self.vertices.len())
             .map_err(RenderTargetError::Frame)?;
@@ -215,7 +276,7 @@ impl WgpuRenderer {
         self.queue.write_buffer(
             &self.camera_uniform_buffer,
             0,
-            bytemuck::bytes_of(&camera_uniform),
+            bytemuck::bytes_of(&projection.camera_uniform),
         );
         let camera_uniform_upload = uniform_started_at.elapsed();
 
@@ -253,32 +314,16 @@ impl WgpuRenderer {
                 pass.set_pipeline(&self.target_pipeline);
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-                for batch in &self.draw_batches {
-                    let scissor = match batch.screen_clip {
-                        Some(clip) => {
-                            let Some(local) = screen_clip_to_scissor(clip, local_viewport, scale)
-                            else {
-                                continue;
-                            };
-                            let Some(scissor) = offset_scissor(local, target_scissor) else {
-                                continue;
-                            };
-                            scissor
-                        }
-                        None => target_scissor,
-                    };
-                    pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
-                    pass.draw(batch.vertex_range.clone(), 0..1);
-                }
+                projection.draw_batches(&mut pass, &self.draw_batches);
             }
         }
         self.queue.submit([encoder.finish()]);
         target.mark_written();
         let encode = encode_started_at.elapsed();
 
-        Ok(render_report(
+        let mut report = render_report(
             RenderStatus::Drawn,
-            tessellation,
+            preparation.total(),
             upload,
             camera_uniform_upload,
             Duration::ZERO,
@@ -287,7 +332,9 @@ impl WgpuRenderer {
             false,
             true,
             tessellation_stats,
-        ))
+        );
+        report.metrics.preparation = Some(preparation);
+        Ok(report)
     }
 
     fn render_with_metrics_in_region(
@@ -297,55 +344,38 @@ impl WgpuRenderer {
         viewport: Option<LogicalViewportRegion>,
     ) -> Result<RenderReport, RendererFrameError> {
         let frame_started_at = Instant::now();
-        let (_, _, camera_uniform) = self.surface_geometry_context(*camera, viewport)?;
-        let tessellation_started_at = Instant::now();
+        let projection = self.surface_geometry_context(*camera, viewport)?;
+        let (stats, preparation) =
+            self.prepare_direct_scene(scene, &projection, frame_started_at)?;
+        self.draw_validated_geometry(
+            scene.background(),
+            projection,
+            ValidatedGeometry::Streaming(&stats, &preparation),
+            frame_started_at,
+        )
+    }
+
+    fn prepare_direct_scene(
+        &mut self,
+        scene: &Scene,
+        projection: &SceneProjection,
+        started: Instant,
+    ) -> Result<(TessellationStats, RendererPreparationMetrics), RendererFrameError> {
         if !scene_estimate_fits_streaming_device(scene, &self.device, 0, self.vertex_capacity) {
             return Err(RendererFrameError::GeometryCapacityTooLarge);
         }
         self.vertices.clear();
         self.draw_batches.clear();
-        let tessellation_stats =
-            tessellate_scene(scene, &mut self.vertices, &mut self.draw_batches)?;
-        let tessellation = tessellation_started_at.elapsed();
-
-        let geometry_extents = GeometryExtents::from_vertices(&self.vertices);
-        if !geometry_is_safe_for(
-            geometry_extents,
-            GeometryValidationSource::Tessellated(&self.vertices),
-            camera_uniform,
-        ) {
-            return Err(RendererFrameError::InvalidGeometryTransform);
-        }
-
-        let upload_started_at = Instant::now();
-        self.ensure_vertex_capacity(self.vertices.len())?;
-        let upload = upload_started_at.elapsed();
-
-        let vertex_buffer = Arc::clone(&self.vertex_buffer);
-        let draw_batches = std::mem::take(&mut self.draw_batches);
-        let vertices = std::mem::take(&mut self.vertices);
-        let result = self.draw_geometry(
-            scene.background(),
-            &vertex_buffer,
-            vertices.len(),
-            geometry_extents,
-            GeometryValidationSource::Tessellated(&vertices),
-            None,
-            &draw_batches,
-            *camera,
-            tessellation,
-            upload,
-            false,
-            true,
-            false,
-            Some(&vertices),
-            tessellation_stats,
-            frame_started_at,
-            viewport,
-        );
-        self.vertices = vertices;
-        self.draw_batches = draw_batches;
-        result
+        let mut preparation = RendererPreparationMetrics::default();
+        let stats = tessellate_and_validate(
+            scene,
+            projection.camera_uniform,
+            &mut self.vertices,
+            &mut self.draw_batches,
+            &mut preparation,
+        )?;
+        preparation.other = started.elapsed().saturating_sub(preparation.total());
+        Ok((stats, preparation))
     }
 
     /// Tessellates a scene once and uploads immutable geometry to a dedicated GPU buffer.
@@ -442,168 +472,144 @@ impl WgpuRenderer {
             return Err(PreparedSceneRenderError::RendererMismatch);
         }
 
-        self.draw_geometry(
-            scene.background,
-            &scene.vertex_buffer,
-            scene.vertex_count,
+        let started = Instant::now();
+        let projection = self
+            .surface_geometry_context(*camera, None)
+            .map_err(PreparedSceneRenderError::Frame)?;
+        if !scene.geometry_validation_cache.validate(
             scene.geometry_extents,
             GeometryValidationSource::Tessellated(&scene.vertices),
-            Some(&scene.geometry_validation_cache),
-            &scene.draw_batches,
-            *camera,
-            Duration::ZERO,
-            Duration::ZERO,
-            true,
-            false,
-            false,
-            None,
-            scene.tessellation,
-            Instant::now(),
-            None,
+            projection.camera_uniform,
+        ) {
+            return Err(PreparedSceneRenderError::Frame(
+                RendererFrameError::InvalidGeometryTransform,
+            ));
+        }
+        self.draw_validated_geometry(
+            scene.background,
+            projection,
+            ValidatedGeometry::Prepared(scene),
+            started,
         )
         .map_err(PreparedSceneRenderError::Frame)
+    }
+
+    pub(super) fn draw_dynamic_geometry(
+        &mut self,
+        mesh: &DynamicMesh2d,
+        background: Color,
+        camera: Camera2d,
+    ) -> Result<RenderReport, RendererFrameError> {
+        let started = Instant::now();
+        let projection = self.surface_geometry_context(camera, None)?;
+        if !mesh.geometry_validation_cache.validate(
+            mesh.geometry_extents,
+            GeometryValidationSource::Dynamic(&mesh.vertices),
+            projection.camera_uniform,
+        ) {
+            return Err(RendererFrameError::InvalidGeometryTransform);
+        }
+        self.draw_validated_geometry(
+            background,
+            projection,
+            ValidatedGeometry::Dynamic(mesh),
+            started,
+        )
     }
 
     fn surface_geometry_context(
         &self,
         camera: Camera2d,
         viewport_region: Option<LogicalViewportRegion>,
-    ) -> Result<(LogicalViewport, ScissorRect, CameraUniform), RendererFrameError> {
+    ) -> Result<SceneProjection, RendererFrameError> {
         let (logical_width, logical_height) = self.logical_size();
         let target_viewport = LogicalViewport::new(logical_width, logical_height)
             .map_err(|_| RendererFrameError::InvalidGeometryTransform)?;
-        let (viewport, viewport_origin) = match viewport_region {
-            Some(region) => (region.viewport(), region.origin().to_vec2()),
-            None => (target_viewport, Vec2::ZERO),
-        };
-        let viewport_max = viewport_origin + viewport.size();
-        if !viewport_origin.is_finite()
-            || !viewport_max.is_finite()
-            || viewport_origin.x < 0.0
-            || viewport_origin.y < 0.0
-            || viewport_max.x > target_viewport.width()
-            || viewport_max.y > target_viewport.height()
-        {
-            return Err(RendererFrameError::InvalidViewport);
-        }
-        let viewport_scissor = logical_viewport_scissor(
-            viewport_origin,
-            viewport,
+        SceneProjection::new(
+            camera,
+            target_viewport,
+            viewport_region,
             self.scale_factor as f32,
             self.config.width,
             self.config.height,
         )
-        .ok_or(RendererFrameError::InvalidViewport)?;
-        let camera_uniform =
-            CameraUniform::new_in_region(camera, viewport, viewport_origin, target_viewport)
-                .ok_or(RendererFrameError::InvalidGeometryTransform)?;
-        Ok((viewport, viewport_scissor, camera_uniform))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn draw_geometry(
+    fn draw_validated_geometry(
         &mut self,
         background: Color,
-        vertex_buffer: &wgpu::Buffer,
-        vertex_count: usize,
-        geometry_extents: GeometryExtents,
-        geometry_validation: GeometryValidationSource<'_>,
-        geometry_validation_cache: Option<&GeometryValidationCache>,
-        draw_batches: &[PreparedDrawBatch],
-        camera: Camera2d,
-        tessellation: Duration,
-        mut upload: Duration,
-        geometry_reused: bool,
-        geometry_streamed: bool,
-        uses_dynamic_pipeline: bool,
-        pending_vertex_upload: Option<&[Vertex]>,
-        tessellation_stats: TessellationStats,
+        projection: SceneProjection,
+        geometry: ValidatedGeometry<'_>,
         frame_started_at: Instant,
-        viewport_region: Option<LogicalViewportRegion>,
     ) -> Result<RenderReport, RendererFrameError> {
-        let (viewport, viewport_scissor, camera_uniform) =
-            self.surface_geometry_context(camera, viewport_region)?;
-        if !geometry_is_safe_for_cached(
-            geometry_validation_cache,
-            geometry_extents,
-            geometry_validation,
-            camera_uniform,
-        ) {
-            return Err(RendererFrameError::InvalidGeometryTransform);
+        let mut metrics = RendererFrameMetrics::default();
+        match geometry {
+            ValidatedGeometry::Streaming(stats, preparation) => {
+                metrics.tessellation = preparation.total();
+                metrics.preparation = Some(*preparation);
+                metrics.tessellation_stats = *stats;
+                metrics.geometry_streamed = true;
+                let started = Instant::now();
+                self.ensure_vertex_capacity(self.vertices.len())?;
+                metrics.upload = started.elapsed();
+            }
+            ValidatedGeometry::Prepared(scene) => {
+                metrics.tessellation_stats = scene.tessellation;
+                metrics.geometry_reused = true;
+            }
+            ValidatedGeometry::Dynamic(_) => metrics.geometry_streamed = true,
         }
 
         let surface_acquire_started_at = Instant::now();
-        let surface_texture = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            wgpu::CurrentSurfaceTexture::Timeout => {
-                return Ok(render_report(
-                    RenderStatus::Skipped(RendererSurfaceStatus::Timeout),
-                    tessellation,
-                    upload,
-                    Duration::ZERO,
-                    surface_acquire_started_at.elapsed(),
-                    Duration::ZERO,
-                    frame_started_at.elapsed(),
-                    geometry_reused,
-                    geometry_streamed,
-                    tessellation_stats,
-                ));
-            }
-            wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(render_report(
-                    RenderStatus::Skipped(RendererSurfaceStatus::Occluded),
-                    tessellation,
-                    upload,
-                    Duration::ZERO,
-                    surface_acquire_started_at.elapsed(),
-                    Duration::ZERO,
-                    frame_started_at.elapsed(),
-                    geometry_reused,
-                    geometry_streamed,
-                    tessellation_stats,
-                ));
-            }
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                let _ = self.resize(self.config.width, self.config.height);
-                return Ok(render_report(
-                    RenderStatus::Skipped(RendererSurfaceStatus::Outdated),
-                    tessellation,
-                    upload,
-                    Duration::ZERO,
-                    surface_acquire_started_at.elapsed(),
-                    Duration::ZERO,
-                    frame_started_at.elapsed(),
-                    geometry_reused,
-                    geometry_streamed,
-                    tessellation_stats,
-                ));
-            }
-            wgpu::CurrentSurfaceTexture::Lost => {
-                return Err(RendererFrameError::Surface(RendererSurfaceStatus::Lost));
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                return Err(RendererFrameError::Surface(
-                    RendererSurfaceStatus::Validation,
-                ));
+        let acquired = self.acquire_surface()?;
+        metrics.surface_acquire = surface_acquire_started_at.elapsed();
+        let surface_texture = match acquired {
+            SurfaceAcquisition::Acquired(texture) => texture,
+            SurfaceAcquisition::Skipped(status) => {
+                metrics.total_cpu = frame_started_at.elapsed();
+                return Ok(RenderReport {
+                    status: RenderStatus::Skipped(status),
+                    metrics,
+                });
             }
         };
-        let surface_acquire = surface_acquire_started_at.elapsed();
-        let vertex_upload_started_at = Instant::now();
-        if let Some(vertices) = pending_vertex_upload
-            && !vertices.is_empty()
-        {
-            self.queue
-                .write_buffer(vertex_buffer, 0, bytemuck::cast_slice(vertices));
-        }
-        upload = upload.saturating_add(vertex_upload_started_at.elapsed());
+
+        let dynamic_batch;
+        let (pipeline, vertex_buffer, batches): (_, _, &[PreparedDrawBatch]) = match geometry {
+            ValidatedGeometry::Streaming(..) => {
+                if !self.vertices.is_empty() {
+                    let started = Instant::now();
+                    self.queue.write_buffer(
+                        &self.vertex_buffer,
+                        0,
+                        bytemuck::cast_slice(&self.vertices),
+                    );
+                    metrics.upload += started.elapsed();
+                }
+                (&self.pipeline, &self.vertex_buffer, &self.draw_batches)
+            }
+            ValidatedGeometry::Prepared(scene) => {
+                (&self.pipeline, &scene.vertex_buffer, &scene.draw_batches)
+            }
+            ValidatedGeometry::Dynamic(mesh) => {
+                dynamic_batch = (!mesh.vertices.is_empty()).then_some(PreparedDrawBatch {
+                    vertex_range: 0..mesh.vertices.len() as u32,
+                    screen_clip: None,
+                });
+                (
+                    &self.dynamic_pipeline,
+                    &mesh.vertex_buffer,
+                    dynamic_batch.as_slice(),
+                )
+            }
+        };
         let camera_uniform_upload_started_at = Instant::now();
         self.queue.write_buffer(
             &self.camera_uniform_buffer,
             0,
-            bytemuck::bytes_of(&camera_uniform),
+            bytemuck::bytes_of(&projection.camera_uniform),
         );
-        let camera_uniform_upload = camera_uniform_upload_started_at.elapsed();
+        metrics.camera_uniform_upload = camera_uniform_upload_started_at.elapsed();
 
         let encode_submit_present_started_at = Instant::now();
         let surface_view = surface_texture
@@ -640,36 +646,11 @@ impl WgpuRenderer {
                 multiview_mask: None,
             });
 
-            if vertex_count > 0 {
-                let pipeline = if uses_dynamic_pipeline {
-                    &self.dynamic_pipeline
-                } else {
-                    &self.pipeline
-                };
+            if !batches.is_empty() {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &self.camera_bind_group, &[]);
                 pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-                for batch in draw_batches {
-                    let scissor = match batch.screen_clip {
-                        Some(screen_clip) => {
-                            let Some(local_scissor) = screen_clip_to_scissor(
-                                screen_clip,
-                                viewport,
-                                self.scale_factor as f32,
-                            ) else {
-                                continue;
-                            };
-                            let Some(scissor) = offset_scissor(local_scissor, viewport_scissor)
-                            else {
-                                continue;
-                            };
-                            scissor
-                        }
-                        None => viewport_scissor,
-                    };
-                    pass.set_scissor_rect(scissor.x, scissor.y, scissor.width, scissor.height);
-                    pass.draw(batch.vertex_range.clone(), 0..1);
-                }
+                projection.draw_batches(&mut pass, batches);
             }
         }
 
@@ -677,20 +658,12 @@ impl WgpuRenderer {
         self.queue.submit([encoder.finish()]);
         self.notify_before_present();
         self.queue.present(surface_texture);
-        let encode_submit_present = encode_submit_present_started_at.elapsed();
-
-        Ok(render_report(
-            RenderStatus::Drawn,
-            tessellation,
-            upload,
-            camera_uniform_upload,
-            surface_acquire,
-            encode_submit_present,
-            frame_started_at.elapsed(),
-            geometry_reused,
-            geometry_streamed,
-            tessellation_stats,
-        ))
+        metrics.encode_submit_present = encode_submit_present_started_at.elapsed();
+        metrics.total_cpu = frame_started_at.elapsed();
+        Ok(RenderReport {
+            status: RenderStatus::Drawn,
+            metrics,
+        })
     }
 
     pub(super) fn ensure_vertex_capacity(

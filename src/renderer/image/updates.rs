@@ -58,22 +58,6 @@ fn replacement_array<T: Copy>(
     Ok(Some(replacement))
 }
 
-fn instance_for(image: &Image2d, sprite: ImageSprite2d) -> ImageInstance {
-    let origin = sprite.destination.origin().to_vec2();
-    let viewport = sprite.destination.viewport();
-    let source = sprite.source;
-    ImageInstance {
-        destination: [origin.x, origin.y, viewport.width(), viewport.height()],
-        uv_rect: [
-            (source.x as f32 + 0.5) / image.width as f32,
-            (source.y as f32 + 0.5) / image.height as f32,
-            (source.x as f32 + source.width as f32 - 0.5) / image.width as f32,
-            (source.y as f32 + source.height as f32 - 0.5) / image.height as f32,
-        ],
-        tint: sprite.tint.to_array(),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(in crate::renderer) fn update_image_batch_resources<I>(
     device: &wgpu::Device,
@@ -189,11 +173,17 @@ where
     batch.sprites.clear();
     batch.instances.clear();
     for sprite in sprites {
-        batch.instances.push(instance_for(image, sprite));
+        batch.instances.push(ImageInstance::from_sprite(sprite));
         batch.sprites.push(sprite);
     }
     batch.budget = budget;
-    let uploaded = count * std::mem::size_of::<ImageInstance>();
+    // A clip-only glyph update can force CPU compaction while the existing
+    // instance buffer already holds every active sprite in the correct order.
+    let uploaded = if sprites_unchanged && !replaced {
+        0
+    } else {
+        count * std::mem::size_of::<ImageInstance>()
+    };
     if uploaded > 0 {
         queue.write_buffer(
             &batch.instance_buffer,

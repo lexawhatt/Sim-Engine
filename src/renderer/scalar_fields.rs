@@ -1,16 +1,15 @@
 //! Scalar-texture updates, recovery, color mapping and heatmap drawing.
 
 use super::{
-    Arc, Color, ColorMap, Duration, Error, HeatmapUniform, Instant, MAX_PORTABLE_SHADER_VALUE,
-    RenderReport, RenderStatus, RenderTarget2d, RendererFrameError, RendererSurfaceStatus,
-    ScalarField, ScalarFieldSampling, TessellationStats, WgpuRenderer,
-    clone_scalar_field_for_restore, color_map_lut, compact_scalar_field_for_retention,
-    create_cached_color_map, create_scalar_field_texture, create_scalar_field_texture_resources,
-    fmt, is_portable_shader_source, premultiplied_wgpu_color, prepared_scene_belongs_to,
-    render_report, scalar_field_sources_are_portable, scalar_normalization_is_portable,
-    scalar_region_result_range, scalar_value_range_extent, upload_scalar_field_texture,
-    upload_scalar_field_texture_region, validate_scalar_field_device_extent,
-    validate_scalar_field_texture_region,
+    Arc, Color, ColorMap, Duration, Error, HeatmapUniform, Instant, RenderReport, RenderStatus,
+    RenderTarget2d, RendererFrameError, ScalarField, ScalarFieldSampling, TessellationStats,
+    WgpuRenderer, clone_scalar_field_for_restore, color_map_lut,
+    compact_scalar_field_for_retention, create_cached_color_map, create_scalar_field_texture,
+    create_scalar_field_texture_resources, fmt, initialization::SurfaceAcquisition,
+    premultiplied_wgpu_color, prepared_scene_belongs_to, render_report,
+    scalar_normalization_is_portable, scalar_range::ScalarRange, scalar_value_range_extent,
+    upload_scalar_field_texture, upload_scalar_field_texture_region,
+    validate_scalar_field_device_extent,
 };
 
 /// Renderer-owned scalar texture retaining its validated source field.
@@ -18,8 +17,7 @@ pub struct ScalarFieldTexture {
     pub(super) renderer_identity: Arc<()>,
     pub(super) texture: wgpu::Texture,
     pub(super) field: ScalarField,
-    pub(super) source_minimum: f32,
-    pub(super) source_maximum: f32,
+    pub(super) source_range: ScalarRange,
 }
 
 impl ScalarFieldTexture {
@@ -192,19 +190,15 @@ impl WgpuRenderer {
         let upload_started_at = Instant::now();
         self.validate_scalar_field_texture(texture)?;
         validate_scalar_field_device_extent(&self.device, &field)?;
-        if !scalar_field_sources_are_portable(&field) {
-            return Err(ScalarFieldTextureError::NonPortableValue);
-        }
+        let source_range = ScalarRange::for_field(&field)?;
         let field = compact_scalar_field_for_retention(field)?;
-        let (source_minimum, source_maximum) = field.value_range();
         let reallocated = texture.width() != field.width() || texture.height() != field.height();
         if reallocated {
             texture.texture = create_scalar_field_texture(&self.device, &field)?;
         }
         upload_scalar_field_texture(&self.queue, &texture.texture, &field)?;
         texture.field = field;
-        texture.source_minimum = source_minimum;
-        texture.source_maximum = source_maximum;
+        texture.source_range = source_range;
         Ok(ScalarFieldUploadReport {
             upload: upload_started_at.elapsed(),
             reallocated,
@@ -212,6 +206,10 @@ impl WgpuRenderer {
     }
 
     /// Updates a rectangular scalar texture region without recreating it.
+    ///
+    /// Source bounds normally require only the changed cells. Removing the last
+    /// copy of an extremum can require a full grid scan. An invalid resulting
+    /// extent is rejected before the retained field or GPU texture changes.
     pub fn update_scalar_field_texture_region(
         &self,
         texture: &mut ScalarFieldTexture,
@@ -223,45 +221,10 @@ impl WgpuRenderer {
     ) -> Result<ScalarFieldUploadReport, ScalarFieldTextureError> {
         let upload_started_at = Instant::now();
         self.validate_scalar_field_texture(texture)?;
-        if values.iter().any(|value| !value.is_finite()) {
-            return Err(ScalarFieldTextureError::NonFiniteUpdateValue);
-        }
-        if values
-            .iter()
-            .copied()
-            .any(|value| !is_portable_shader_source(value))
-        {
-            return Err(ScalarFieldTextureError::NonPortableValue);
-        }
-        validate_scalar_field_texture_region(
-            texture.width(),
-            texture.height(),
-            x,
-            y,
-            width,
-            height,
-            values.len(),
-        )?;
-        let update_minimum = values.iter().copied().fold(f32::INFINITY, f32::min);
-        let update_maximum = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let overwrites_extremum = (y..y + height).any(|row| {
-            let start = row * texture.width() + x;
-            texture.field.values()[start..start + width]
-                .iter()
-                .any(|value| *value == texture.source_minimum || *value == texture.source_maximum)
-        });
-        let (source_minimum, source_maximum) = if overwrites_extremum {
-            scalar_region_result_range(&texture.field, x, y, width, height, values)
-        } else {
-            (
-                texture.source_minimum.min(update_minimum),
-                texture.source_maximum.max(update_maximum),
-            )
-        };
-        let source_extent = f64::from(source_maximum) - f64::from(source_minimum);
-        if !source_extent.is_finite() || source_extent > f64::from(MAX_PORTABLE_SHADER_VALUE) {
-            return Err(ScalarFieldTextureError::NonPortableValue);
-        }
+        let source_range =
+            texture
+                .source_range
+                .after_region(&texture.field, x, y, width, height, values)?;
         texture
             .field
             .replace_region(x, y, width, height, values)
@@ -283,8 +246,7 @@ impl WgpuRenderer {
             height,
             values,
         )?;
-        texture.source_minimum = source_minimum;
-        texture.source_maximum = source_maximum;
+        texture.source_range = source_range;
         Ok(ScalarFieldUploadReport {
             upload: upload_started_at.elapsed(),
             reallocated: false,
@@ -450,12 +412,11 @@ impl WgpuRenderer {
             sampling,
         );
         let acquire_started_at = Instant::now();
-        let surface_texture = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            wgpu::CurrentSurfaceTexture::Timeout => {
+        let surface_texture = match self.acquire_surface()? {
+            SurfaceAcquisition::Acquired(texture) => texture,
+            SurfaceAcquisition::Skipped(status) => {
                 return Ok(render_report(
-                    RenderStatus::Skipped(RendererSurfaceStatus::Timeout),
+                    RenderStatus::Skipped(status),
                     Duration::ZERO,
                     Duration::ZERO,
                     Duration::ZERO,
@@ -465,43 +426,6 @@ impl WgpuRenderer {
                     false,
                     true,
                     TessellationStats::default(),
-                ));
-            }
-            wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(render_report(
-                    RenderStatus::Skipped(RendererSurfaceStatus::Occluded),
-                    Duration::ZERO,
-                    Duration::ZERO,
-                    Duration::ZERO,
-                    acquire_started_at.elapsed(),
-                    Duration::ZERO,
-                    frame_started_at.elapsed(),
-                    false,
-                    true,
-                    TessellationStats::default(),
-                ));
-            }
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                let _ = self.resize(self.config.width, self.config.height);
-                return Ok(render_report(
-                    RenderStatus::Skipped(RendererSurfaceStatus::Outdated),
-                    Duration::ZERO,
-                    Duration::ZERO,
-                    Duration::ZERO,
-                    acquire_started_at.elapsed(),
-                    Duration::ZERO,
-                    frame_started_at.elapsed(),
-                    false,
-                    true,
-                    TessellationStats::default(),
-                ));
-            }
-            wgpu::CurrentSurfaceTexture::Lost => {
-                return Err(RendererFrameError::Surface(RendererSurfaceStatus::Lost));
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                return Err(RendererFrameError::Surface(
-                    RendererSurfaceStatus::Validation,
                 ));
             }
         };
@@ -688,15 +612,21 @@ impl WgpuRenderer {
     }
 
     pub(super) fn color_map_view(&mut self, color_map: &ColorMap) -> wgpu::TextureView {
-        let lut = color_map_lut(color_map);
+        self.color_map_lut_view(&color_map_lut(color_map))
+    }
+
+    pub(super) fn color_map_lut_view(
+        &mut self,
+        lut: &[u8; super::COLOR_MAP_LUT_SIZE as usize * 4],
+    ) -> wgpu::TextureView {
         if let Some(cached) = self
             .color_map_cache
             .as_ref()
-            .filter(|cached| cached.lut == lut)
+            .filter(|cached| &cached.lut == lut)
         {
             return cached.view.clone();
         }
-        let cached = create_cached_color_map(&self.device, &self.queue, lut);
+        let cached = create_cached_color_map(&self.device, &self.queue, *lut);
         let view = cached.view.clone();
         self.color_map_cache = Some(cached);
         view

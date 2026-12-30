@@ -427,17 +427,17 @@ fn destination_from_metrics(
     y: f32,
     scale: f32,
 ) -> Result<LogicalViewportRegion, TextError> {
-    // Image quads map texel centers to their boundaries. Two transparent border
-    // texels preserve bitmap scale and keep the bilinear halo inside full MSAA
-    // coverage, even when the baseline falls between physical pixels.
+    // Edge-to-edge sampling needs the complete two-texel transparent border.
+    // Its inner edge keeps the raster at the intended bearing while the outer
+    // edge gives the bilinear halo full coverage at fractional baselines.
     LogicalViewportRegion::new(
         LogicalScreenPosition::new(
-            x + (glyph.bearing_x as f32 - 1.5) / scale,
-            y + (glyph.bearing_y as f32 - 1.5) / scale,
+            x + (glyph.bearing_x as f32 - 2.0) / scale,
+            y + (glyph.bearing_y as f32 - 2.0) / scale,
         ),
         LogicalViewport::new(
-            (glyph.width as f32 + 3.0) / scale,
-            (glyph.height as f32 + 3.0) / scale,
+            (glyph.width as f32 + 4.0) / scale,
+            (glyph.height as f32 + 4.0) / scale,
         )
         .map_err(|_| TextError::InvalidPlacement)?,
     )

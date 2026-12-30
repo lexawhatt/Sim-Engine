@@ -12,7 +12,7 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-for scenario in repeat fail dirty head missing_alpha; do
+for scenario in repeat fail dirty head missing_alpha missing_views; do
     repository="$test_root/$scenario"
     mkdir -p "$repository/scripts"
     cp "$project_root/scripts/release_snapshot_gate.sh" "$repository/scripts/"

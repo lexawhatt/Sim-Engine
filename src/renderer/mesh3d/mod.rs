@@ -122,12 +122,9 @@ fn world(value: f32) -> WorldLength {
 
 const INITIAL_INSTANCE_CAPACITY: usize = 16;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-// Hidden fragments are biased one implementation depth unit away from the
-// camera; visible fragments are biased one unit toward it and are rendered
-// last. This defines a two-unit coplanar tolerance: exact/shared surface edges
-// resolve solid, while occlusion must exceed that tolerance to resolve dashed.
-const HIDDEN_EDGE_DEPTH_BIAS: i32 = 1;
-const VISIBLE_EDGE_DEPTH_BIAS: i32 = -1;
+// Both passes use one depth threshold. LessEqual and Greater must be
+// complementary even when stroke coverage or widths differ.
+const EDGE_DEPTH_BIAS: i32 = -2;
 static NEXT_SCENE3D_ID: AtomicU64 = AtomicU64::new(1);
 
 #[repr(C)]
@@ -278,6 +275,8 @@ pub(super) struct Mesh3dRenderer {
     clipped_surface_buffer: Option<wgpu::Buffer>,
     clipped_surface_capacity: usize,
     surface_frame: SurfaceFrame,
+    // Used only by layered rendering to preflight detail before any draw.
+    layer_detail_frame: SurfaceFrame,
     clipped_visible_edge_pipeline: wgpu::RenderPipeline,
     clipped_hidden_edge_pipeline: wgpu::RenderPipeline,
     clipped_edge_buffer: Option<wgpu::Buffer>,

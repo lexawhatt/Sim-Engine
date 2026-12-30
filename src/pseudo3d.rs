@@ -437,20 +437,32 @@ pub struct Camera3d {
 impl Camera3d {
     /// Builds a camera looking from `position` toward `target`.
     ///
-    /// `up_hint` must not be zero or parallel to the view direction.
+    /// `up_hint` must be nonzero. The sine of its angle to the view direction
+    /// must exceed `f32::EPSILON` in magnitude, for a stable roll axis. A
+    /// parallel, antiparallel or nearly parallel hint returns
+    /// [`Pseudo3dError::InvalidCameraBasis`].
     pub fn look_at(
         position: Vec3,
         target: Vec3,
         up_hint: Vec3,
         projection: Projection3d,
     ) -> Result<Self, Pseudo3dError> {
-        let forward = target.checked_sub(position)?.normalized()?;
-        let right = cross_f64(forward, up_hint)
-            .and_then(normalize_f64)
-            .ok_or(Pseudo3dError::InvalidCameraBasis)?;
-        let up = cross_f64(right, forward)
-            .and_then(normalize_f64)
-            .ok_or(Pseudo3dError::InvalidCameraBasis)?;
+        let direction = subtract_f64(target, position);
+        // Preserve the public vector range check, but do not use its rounded
+        // f32 result for either the cross product or normalization.
+        Vec3::from_f64(direction.0, direction.1, direction.2)?;
+        let direction_length = tuple_length(direction);
+        if direction_length == 0.0 {
+            return Err(Pseudo3dError::ZeroLengthVector);
+        }
+        let side = cross_f64(direction, up_hint);
+        if tuple_length(side) <= direction_length * length_f64(up_hint) * f64::from(f32::EPSILON) {
+            return Err(Pseudo3dError::InvalidCameraBasis);
+        }
+        let forward = normalize_f64(direction).ok_or(Pseudo3dError::InvalidCameraBasis)?;
+        let right = normalize_f64(side).ok_or(Pseudo3dError::InvalidCameraBasis)?;
+        let up =
+            normalize_f64(cross_f64(side, forward)).ok_or(Pseudo3dError::InvalidCameraBasis)?;
         Ok(Self {
             position,
             right,
@@ -783,17 +795,20 @@ fn f64_row_to_f32(row: [f64; 4]) -> Result<[f32; 4], Pseudo3dError> {
     ])
 }
 
-fn cross_f64(left: Vec3, right: Vec3) -> Option<(f64, f64, f64)> {
-    let result = (
-        left.y as f64 * right.z as f64 - left.z as f64 * right.y as f64,
-        left.z as f64 * right.x as f64 - left.x as f64 * right.z as f64,
-        left.x as f64 * right.y as f64 - left.y as f64 * right.x as f64,
-    );
-    result.0.is_finite().then_some(result)
+fn cross_f64(left: (f64, f64, f64), right: Vec3) -> (f64, f64, f64) {
+    (
+        left.1 * right.z as f64 - left.2 * right.y as f64,
+        left.2 * right.x as f64 - left.0 * right.z as f64,
+        left.0 * right.y as f64 - left.1 * right.x as f64,
+    )
+}
+
+fn tuple_length(vector: (f64, f64, f64)) -> f64 {
+    (vector.0 * vector.0 + vector.1 * vector.1 + vector.2 * vector.2).sqrt()
 }
 
 fn normalize_f64(vector: (f64, f64, f64)) -> Option<Vec3> {
-    let length = (vector.0 * vector.0 + vector.1 * vector.1 + vector.2 * vector.2).sqrt();
+    let length = tuple_length(vector);
     if !length.is_finite() || length == 0.0 {
         return None;
     }
@@ -938,6 +953,27 @@ mod tests {
             Camera3d::look_at(vector(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Z, projection),
             Err(Pseudo3dError::InvalidCameraBasis)
         );
+    }
+
+    #[test]
+    fn camera_rejects_unstable_roll_before_normalizing_the_direction() {
+        let projection = Projection3d::perspective(1.0, 1.0, world(0.1), world(10.0)).unwrap();
+        let target = vector(0.0, 3.0, 4.0);
+        for up in [
+            target,
+            vector(0.0, -6.0, -8.0),
+            vector(1e-7, 3.0, 4.0),
+            Vec3::ZERO,
+        ] {
+            assert_eq!(
+                Camera3d::look_at(Vec3::ZERO, target, up, projection),
+                Err(Pseudo3dError::InvalidCameraBasis)
+            );
+        }
+        for scale in [1e-30, 1.0, 1e30] {
+            let up = vector(1e-5 * scale, 3.0 * scale, 4.0 * scale);
+            assert!(Camera3d::look_at(Vec3::ZERO, target, up, projection).is_ok());
+        }
     }
 
     #[test]

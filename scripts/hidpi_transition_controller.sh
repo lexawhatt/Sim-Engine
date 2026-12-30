@@ -25,8 +25,13 @@ if [[ "$ready" != 1 ]]; then
     exit 1
 fi
 
-output_id=$(kscreen-doctor -j | sed -n 's/^[[:space:]]*"id": \([0-9][0-9]*\),/\1/p' | head -n 1)
-if [[ -z "$output_id" ]]; then
+if ! output_id=$(kscreen-doctor -j | python3 -c '
+import json, sys
+outputs = json.load(sys.stdin)["outputs"]
+if len(outputs) != 1:
+    sys.exit("expected one nested output")
+print(int(outputs[0]["id"]))
+'); then
     kill "$fixture_pid" 2>/dev/null || true
     wait "$fixture_pid" 2>/dev/null || true
     echo "nested compositor exposed no configurable output" >&2

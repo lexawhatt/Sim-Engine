@@ -3,14 +3,13 @@
 use super::{
     Arc, Camera2d, CameraUniform, Color, Duration, Error, Instant, LogicalViewport,
     ParticleDrawPreparation, ParticleGpu, ParticleInstance2d, RenderReport, RenderStatus,
-    RenderTarget2d, RenderTargetLoad, RendererFrameError, RendererSurfaceStatus, TessellationStats,
-    WgpuRenderer, allocate_particle_staging, buffer_capacity_fits, compact_particle_instances,
-    create_particle_instance_buffer, fmt, particle_budgeted_capacity, particle_idle_statistics,
-    particle_instances_to_gpu, particle_statistics_with_budget, particle_update_range,
-    particle_visible_index_is_selected, premultiplied_wgpu_color, prepared_scene_belongs_to,
-    render_report, restore_particle_field_resources, uniformly_sampled_index,
+    RenderTarget2d, RenderTargetLoad, RendererFrameError, TessellationStats, WgpuRenderer,
+    allocate_particle_staging, buffer_capacity_fits, compact_particle_instances,
+    create_particle_instance_buffer, fmt, initialization::SurfaceAcquisition,
+    particle_budgeted_capacity, particle_idle_statistics, particle_instances_to_gpu,
+    particle_selection::ParticleSelection, particle_update_range, premultiplied_wgpu_color,
+    prepared_scene_belongs_to, render_report, restore_particle_field_resources,
     validate_particle_retained_capacities, validate_particle_retained_count,
-    validate_particle_staging_capacity, visible_particle_count,
 };
 
 /// Counts associated with one particle-field update or draw.
@@ -23,6 +22,7 @@ pub struct ParticleStatistics {
     pub(super) budget_limited: usize,
     pub(super) dropped: usize,
     pub(super) rendered: usize,
+    pub(super) uploaded_instance_bytes: usize,
 }
 
 impl ParticleStatistics {
@@ -54,6 +54,12 @@ impl ParticleStatistics {
     /// Returns instances rejected before GPU submission.
     pub fn dropped(self) -> usize {
         self.dropped
+    }
+
+    /// Returns bytes actually queued for the selected instances, excluding
+    /// camera uniforms. Skipped frames and reused selections report zero.
+    pub const fn uploaded_instance_bytes(self) -> usize {
+        self.uploaded_instance_bytes
     }
 
     /// Returns instances submitted to the particle draw call.
@@ -190,12 +196,15 @@ impl Error for ParticleBudgetError {}
 ///
 /// The field retains its validated CPU instances so it can be recreated after
 /// device loss. Its GPU instance buffer grows only when a replacement exceeds
-/// the current capacity.
+/// the current capacity. Repeated draws with the same local camera and viewport
+/// still validate visibility but reuse the uploaded selection until the field
+/// or budget changes. Restored fields always start without an uploaded selection.
 pub struct ParticleField2d {
     pub(super) renderer_identity: Arc<()>,
     pub(super) instance_buffer: Arc<wgpu::Buffer>,
     pub(super) instances: Vec<ParticleGpu>,
     pub(super) visible_instances: Vec<ParticleGpu>,
+    pub(super) selection: ParticleSelection,
     pub(super) instance_capacity: usize,
     pub(super) budget: ParticleRenderBudget,
     pub(super) statistics: ParticleStatistics,
@@ -411,6 +420,7 @@ impl WgpuRenderer {
             renderer_identity: Arc::clone(&self.renderer_identity),
             instance_buffer,
             statistics: particle_idle_statistics(instances.len()),
+            selection: Default::default(),
             instances,
             visible_instances,
             instance_capacity,
@@ -450,6 +460,7 @@ impl WgpuRenderer {
             field.instances = instances;
         }
         field.budget = budget;
+        field.selection = ParticleSelection::default();
         field.visible_instances = visible_instances;
         field.statistics = particle_idle_statistics(field.instances.len());
         Ok(())
@@ -497,6 +508,7 @@ impl WgpuRenderer {
         }
         field.statistics = particle_idle_statistics(instances.len());
         field.instances = instances;
+        field.selection = ParticleSelection::default();
         field.visible_instances = visible_instances;
         Ok(ParticleFieldUpdateReport {
             statistics: field.statistics,
@@ -528,6 +540,7 @@ impl WgpuRenderer {
         let range = particle_update_range(first_instance, instances.len(), field.instances.len())?;
         let instances = particle_instances_to_gpu(instances)?;
         if !instances.is_empty() {
+            field.selection = ParticleSelection::default();
             field.instances[range].copy_from_slice(&instances);
         }
         field.statistics = particle_idle_statistics(field.instances.len());
@@ -623,111 +636,16 @@ impl WgpuRenderer {
         let Some(camera_uniform) = CameraUniform::new(camera, viewport) else {
             return Err(RendererFrameError::InvalidGeometryTransform);
         };
-        let instance_count = field.instances.len();
-        let visibility_checked = instance_count.min(field.budget.max_visibility_checks_per_frame);
-        if visibility_checked < instance_count {
-            field.visible_instances.clear();
-            validate_particle_staging_capacity(&field.visible_instances, visibility_checked)?;
-            for candidate_index in 0..visibility_checked {
-                let source_index =
-                    uniformly_sampled_index(candidate_index, instance_count, visibility_checked);
-                let instance = field.instances[source_index];
-                let Some(intersects) =
-                    instance.validated_viewport_intersection(camera_uniform, viewport)
-                else {
-                    return Err(RendererFrameError::InvalidGeometryTransform);
-                };
-                if intersects {
-                    field.visible_instances.push(instance);
-                }
-            }
-            let visible_count = field.visible_instances.len();
-            let selected_count = visible_count.min(field.budget.instance_limit());
-            if selected_count < visible_count {
-                let mut visible_index = 0;
-                field.visible_instances.retain(|_| {
-                    let selected = particle_visible_index_is_selected(
-                        visible_index,
-                        visible_count,
-                        selected_count,
-                    );
-                    visible_index += 1;
-                    selected
-                });
-            }
-            let statistics = particle_statistics_with_budget(
-                instance_count,
-                visibility_checked,
-                visible_count,
-                selected_count,
-                0,
-            );
-            return Ok(ParticleDrawPreparation {
-                camera_uniform,
-                visible_count: selected_count,
-                statistics,
-            });
-        }
-
-        let visible_count = visible_particle_count(&field.instances, camera_uniform, viewport)?;
-        let selected_count = visible_count.min(field.budget.instance_limit());
-        let statistics = particle_statistics_with_budget(
-            instance_count,
-            instance_count,
-            visible_count,
-            selected_count,
-            0,
-        );
-        if selected_count == field.instances.len() {
-            field.visible_instances.clear();
-        } else {
-            field.visible_instances.clear();
-            validate_particle_staging_capacity(&field.visible_instances, selected_count)?;
-            let mut visible_index = 0;
-            for instance in field.instances.iter().copied() {
-                if !instance.intersects_viewport(camera_uniform, viewport) {
-                    continue;
-                }
-                let selected_index = field.visible_instances.len();
-                if selected_index < selected_count
-                    && particle_visible_index_is_selected(
-                        visible_index,
-                        visible_count,
-                        selected_count,
-                    )
-                {
-                    field.visible_instances.push(instance);
-                }
-                visible_index += 1;
-            }
-        }
-        Ok(ParticleDrawPreparation {
-            camera_uniform,
-            visible_count: selected_count,
-            statistics,
-        })
+        field.prepare_selection(camera_uniform, viewport, None)
     }
 
     pub(super) fn upload_particle_draw(
         &self,
-        field: &ParticleField2d,
-        preparation: ParticleDrawPreparation,
+        field: &mut ParticleField2d,
+        preparation: &mut ParticleDrawPreparation,
     ) -> (Duration, Duration) {
-        let visible_instances = if field.visible_instances.is_empty()
-            && preparation.visible_count == field.instances.len()
-        {
-            field.instances.as_slice()
-        } else {
-            field.visible_instances.as_slice()
-        };
         let upload_started_at = Instant::now();
-        if !visible_instances.is_empty() {
-            self.queue.write_buffer(
-                &field.instance_buffer,
-                0,
-                bytemuck::cast_slice(visible_instances),
-            );
-        }
+        preparation.statistics.uploaded_instance_bytes = field.upload_selection(&self.queue);
         let upload = upload_started_at.elapsed();
         let camera_uniform_upload_started_at = Instant::now();
         self.queue.write_buffer(
@@ -747,17 +665,16 @@ impl WgpuRenderer {
         frame_started_at: Instant,
     ) -> Result<RenderReport, RendererFrameError> {
         let preparation_started_at = Instant::now();
-        let preparation = self.prepare_particle_draw(field, camera)?;
+        let mut preparation = self.prepare_particle_draw(field, camera)?;
         let preparation_duration = preparation_started_at.elapsed();
 
         let surface_acquire_started_at = Instant::now();
-        let surface_texture = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            wgpu::CurrentSurfaceTexture::Timeout => {
+        let surface_texture = match self.acquire_surface()? {
+            SurfaceAcquisition::Acquired(texture) => texture,
+            SurfaceAcquisition::Skipped(status) => {
                 field.statistics = preparation.statistics;
                 return Ok(render_report(
-                    RenderStatus::Skipped(RendererSurfaceStatus::Timeout),
+                    RenderStatus::Skipped(status),
                     preparation_duration,
                     Duration::ZERO,
                     Duration::ZERO,
@@ -767,50 +684,11 @@ impl WgpuRenderer {
                     false,
                     true,
                     TessellationStats::default(),
-                ));
-            }
-            wgpu::CurrentSurfaceTexture::Occluded => {
-                field.statistics = preparation.statistics;
-                return Ok(render_report(
-                    RenderStatus::Skipped(RendererSurfaceStatus::Occluded),
-                    preparation_duration,
-                    Duration::ZERO,
-                    Duration::ZERO,
-                    surface_acquire_started_at.elapsed(),
-                    Duration::ZERO,
-                    frame_started_at.elapsed(),
-                    false,
-                    true,
-                    TessellationStats::default(),
-                ));
-            }
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                let _ = self.resize(self.config.width, self.config.height);
-                field.statistics = preparation.statistics;
-                return Ok(render_report(
-                    RenderStatus::Skipped(RendererSurfaceStatus::Outdated),
-                    preparation_duration,
-                    Duration::ZERO,
-                    Duration::ZERO,
-                    surface_acquire_started_at.elapsed(),
-                    Duration::ZERO,
-                    frame_started_at.elapsed(),
-                    false,
-                    true,
-                    TessellationStats::default(),
-                ));
-            }
-            wgpu::CurrentSurfaceTexture::Lost => {
-                return Err(RendererFrameError::Surface(RendererSurfaceStatus::Lost));
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                return Err(RendererFrameError::Surface(
-                    RendererSurfaceStatus::Validation,
                 ));
             }
         };
         let surface_acquire = surface_acquire_started_at.elapsed();
-        let (upload, camera_uniform_upload) = self.upload_particle_draw(field, preparation);
+        let (upload, camera_uniform_upload) = self.upload_particle_draw(field, &mut preparation);
         let encode_submit_present_started_at = Instant::now();
         let surface_view = surface_texture
             .texture
@@ -881,9 +759,9 @@ impl WgpuRenderer {
         frame_started_at: Instant,
     ) -> Result<RenderReport, RendererFrameError> {
         let preparation_started_at = Instant::now();
-        let preparation = self.prepare_particle_draw(field, camera)?;
+        let mut preparation = self.prepare_particle_draw(field, camera)?;
         let preparation_duration = preparation_started_at.elapsed();
-        let (upload, camera_uniform_upload) = self.upload_particle_draw(field, preparation);
+        let (upload, camera_uniform_upload) = self.upload_particle_draw(field, &mut preparation);
         let encode_started_at = Instant::now();
         let mut encoder = self
             .device

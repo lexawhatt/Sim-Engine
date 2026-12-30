@@ -336,6 +336,8 @@ impl Mesh3dRenderReport {
     }
 
     /// CPU time in authoritative source validation, clipping and draw ordering.
+    /// For layered rendering, the low-resolution pass accounts for shared base
+    /// geometry and the native base pass accounts for its own target checks.
     pub const fn preflight_duration(self) -> Duration {
         self.preflight_duration
     }
@@ -374,8 +376,9 @@ impl Mesh3dRenderReport {
     }
 
     /// Retained CPU instance, edge-uniform, object, generated-stream and sorting
-    /// array capacity after the draw, including idle high-water storage. Excludes
-    /// scene sources, dynamic-update scratch and backend memory.
+    /// array capacity after the draw, including idle high-water storage and
+    /// separate layered detail scratch. Excludes scene sources, dynamic-update
+    /// scratch and backend memory.
     pub const fn retained_frame_cpu_bytes(self) -> usize {
         self.retained_frame_cpu_bytes
     }

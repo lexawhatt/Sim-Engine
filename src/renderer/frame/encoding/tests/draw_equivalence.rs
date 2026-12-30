@@ -155,31 +155,32 @@ pub(in crate::renderer) fn assert_gpu_encoding_contract(
     let pipelines = create_pipeline(device, format, sample_count);
     let images = ImageRenderer::new(device, format, sample_count);
     let identity = Arc::new(());
-    let viewport = ResolvedViewport {
-        viewport: LogicalViewport::new(64.0, 64.0).unwrap(),
-        origin: Vec2::ZERO,
-        scissor: ScissorRect {
-            x: 0,
-            y: 0,
-            width: 64,
-            height: 64,
-        },
-        item_clip: None,
-        item_clipped_out: false,
+    let region = |clip| {
+        ResolvedViewport::new(
+            LogicalViewport::new(64.0, 64.0).unwrap(),
+            Vec2::ZERO,
+            clip,
+            1.0,
+            64,
+            64,
+        )
+        .unwrap()
     };
-    let clipped = ResolvedViewport {
-        item_clip: Some(ScissorRect {
-            x: 17,
-            y: 0,
-            width: 31,
-            height: 48,
-        }),
-        ..viewport
-    };
-    let omitted = ResolvedViewport {
-        item_clipped_out: true,
-        ..viewport
-    };
+    let viewport = region(None);
+    let clipped = region(Some(
+        ScreenClipRect::new(
+            LogicalScreenPosition::new(17.0, 0.0),
+            LogicalScreenPosition::new(48.0, 48.0),
+        )
+        .unwrap(),
+    ));
+    let omitted = region(Some(
+        ScreenClipRect::new(
+            LogicalScreenPosition::new(65.0, 0.0),
+            LogicalScreenPosition::new(67.0, 48.0),
+        )
+        .unwrap(),
+    ));
     let uniform =
         CameraUniform::new(screen_camera(viewport.viewport).unwrap(), viewport.viewport).unwrap();
     let camera_binding = binding(
@@ -319,6 +320,7 @@ pub(in crate::renderer) fn assert_gpu_encoding_contract(
         statistics: particle_idle_statistics(1),
         instances: particle_gpu.to_vec(),
         visible_instances: vec![],
+        selection: Default::default(),
         instance_capacity: 1,
         budget: ParticleRenderBudget::UNBOUNDED,
     };

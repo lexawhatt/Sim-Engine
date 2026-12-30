@@ -2,12 +2,11 @@
 
 use super::{
     Arc, Camera2d, Color, Duration, DynamicGpu, Error, GeometryExtents, GeometryValidationCache,
-    GeometryValidationSource, Instant, PreparedDrawBatch, RenderReport, RenderStatus,
-    RendererFrameError, TessellationStats, Vec2, WgpuRenderer, buffer_capacity_fits,
-    create_dynamic_vertex_buffer, dynamic_mesh_bytes, dynamic_vertex_capacity,
-    dynamic_vertices_to_gpu, fmt, prepared_scene_belongs_to, replace_dynamic_mesh_resources,
-    restore_dynamic_mesh_resources, submit_pending_uploads, validate_dynamic_mesh_budget,
-    validate_dynamic_retained_capacity,
+    Instant, RenderReport, RenderStatus, RendererFrameError, Vec2, WgpuRenderer,
+    buffer_capacity_fits, create_dynamic_vertex_buffer, dynamic_mesh_bytes,
+    dynamic_vertex_capacity, dynamic_vertices_to_gpu, fmt, prepared_scene_belongs_to,
+    replace_dynamic_mesh_resources, restore_dynamic_mesh_resources, submit_pending_uploads,
+    validate_dynamic_mesh_budget, validate_dynamic_retained_capacity,
 };
 
 /// One world-space vertex in a dynamic triangle-list mesh.
@@ -467,30 +466,8 @@ impl WgpuRenderer {
         if !background.is_normalized() {
             return Err(DynamicMeshRenderError::InvalidBackground);
         }
-        let draw_batches = (!mesh.vertices.is_empty()).then_some(PreparedDrawBatch {
-            vertex_range: 0..mesh.vertices.len() as u32,
-            screen_clip: None,
-        });
-        self.draw_geometry(
-            background,
-            &mesh.vertex_buffer,
-            mesh.vertices.len(),
-            mesh.geometry_extents,
-            GeometryValidationSource::Dynamic(&mesh.vertices),
-            Some(&mesh.geometry_validation_cache),
-            draw_batches.as_slice(),
-            *camera,
-            Duration::ZERO,
-            Duration::ZERO,
-            false,
-            true,
-            true,
-            None,
-            TessellationStats::default(),
-            Instant::now(),
-            None,
-        )
-        .map_err(DynamicMeshRenderError::Frame)
+        self.draw_dynamic_geometry(mesh, background, *camera)
+            .map_err(DynamicMeshRenderError::Frame)
     }
 
     pub(super) fn validate_dynamic_mesh(

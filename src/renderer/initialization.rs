@@ -3,15 +3,96 @@
 use super::{
     Arc, GpuTimingBatch, GpuTimingStatistics, INITIAL_VERTEX_CAPACITY, ImageRenderer,
     LogicalScreenPosition, LogicalViewport, Mesh3dRenderer, PhysicalScreenPosition,
-    PipelineResources, RendererConfigurationError, RendererCoordinateError, RendererInitError,
-    RendererSurfacePresentMode, WgpuRenderer, WgpuRendererOptions, create_multisample_target,
-    create_pipeline, create_submitted_particle_unit_buffer, create_vertex_buffer, frame,
-    gpu_timing, invoke_pre_present_notify, logical_to_physical_screen, physical_to_logical_screen,
+    PipelineResources, RendererConfigurationError, RendererCoordinateError, RendererFrameError,
+    RendererInitError, RendererSurfacePresentMode, RendererSurfaceStatus, WgpuRenderer,
+    WgpuRendererOptions, create_multisample_target, create_pipeline,
+    create_submitted_particle_unit_buffer, create_vertex_buffer, frame, gpu_timing,
+    invoke_pre_present_notify, logical_to_physical_screen, physical_to_logical_screen,
     preferred_sample_count, select_surface_present_mode, validate_scale_factor,
     validate_surface_dimensions,
 };
 
+// Keep shared access for texture creation and exclusive access for frame scratch.
+// A fresh device starts cold, even when the previous device rendered 3D.
+#[derive(Default)]
+pub(super) struct LazyMesh3dRenderer(std::sync::OnceLock<Mesh3dRenderer>);
+
+impl LazyMesh3dRenderer {
+    pub(super) fn get(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> &Mesh3dRenderer {
+        self.0.get_or_init(|| Mesh3dRenderer::new(device, format))
+    }
+
+    pub(super) fn get_mut(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> &mut Mesh3dRenderer {
+        self.get(device, format);
+        // OnceLock cannot be emptied between initialization and this exclusive borrow.
+        let Some(renderer) = self.0.get_mut() else {
+            unreachable!()
+        };
+        renderer
+    }
+
+    pub(super) fn initialized(&self) -> Option<&Mesh3dRenderer> {
+        self.0.get()
+    }
+
+    pub(super) fn initialized_mut(&mut self) -> Option<&mut Mesh3dRenderer> {
+        self.0.get_mut()
+    }
+}
+
+pub(super) enum SurfaceAcquisition {
+    Acquired(wgpu::SurfaceTexture),
+    Skipped(RendererSurfaceStatus),
+}
+
 impl WgpuRenderer {
+    // All surface paths share the same retry and error policy. Callers keep
+    // their own preparation statistics and only upload after acquisition.
+    pub(super) fn acquire_surface(&self) -> Result<SurfaceAcquisition, RendererFrameError> {
+        use wgpu::CurrentSurfaceTexture;
+        let skipped = match self.surface.get_current_texture() {
+            CurrentSurfaceTexture::Success(texture)
+            | CurrentSurfaceTexture::Suboptimal(texture) => {
+                return Ok(SurfaceAcquisition::Acquired(texture));
+            }
+            CurrentSurfaceTexture::Timeout => RendererSurfaceStatus::Timeout,
+            CurrentSurfaceTexture::Occluded => RendererSurfaceStatus::Occluded,
+            CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.device, &self.config);
+                RendererSurfaceStatus::Outdated
+            }
+            CurrentSurfaceTexture::Lost => {
+                return Err(RendererFrameError::Surface(RendererSurfaceStatus::Lost));
+            }
+            CurrentSurfaceTexture::Validation => {
+                return Err(RendererFrameError::Surface(
+                    RendererSurfaceStatus::Validation,
+                ));
+            }
+        };
+        Ok(SurfaceAcquisition::Skipped(skipped))
+    }
+
+    /// Creates the retained 3D pipelines on this device ahead of the first 3D
+    /// workload. Repeated calls reuse the same pipelines. Call again after
+    /// device recovery if a later 3D frame must avoid first-use setup.
+    pub fn warm_up_3d(&self) {
+        self.mesh3d_renderer.get(&self.device, self.config.format);
+    }
+
+    /// Whether the current device has initialized its retained 3D pipelines.
+    pub fn is_3d_initialized(&self) -> bool {
+        self.mesh3d_renderer.initialized().is_some()
+    }
+
     /// Creates a renderer for a window or canvas surface target.
     ///
     /// `width` and `height` are physical surface pixels. Zero sizes are clamped
@@ -49,6 +130,19 @@ impl WgpuRenderer {
         let surface = instance
             .create_surface(surface_target)
             .map_err(RendererInitError::CreateSurface)?;
+        Self::from_surface(instance, Arc::new(surface), width, height, options, 0).await
+    }
+
+    // Initial creation and replacement share the same device, pipelines and
+    // surface negotiation. Configure only after all fallible preparation.
+    pub(super) async fn from_surface(
+        instance: wgpu::Instance,
+        surface: Arc<wgpu::Surface<'static>>,
+        width: u32,
+        height: u32,
+        options: WgpuRendererOptions,
+        previous_alpha_bytes: usize,
+    ) -> Result<Self, RendererInitError> {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -75,6 +169,11 @@ impl WgpuRenderer {
             .await
             .map_err(RendererInitError::RequestDevice)?;
 
+        let device_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lost = Arc::clone(&device_lost);
+        device.set_device_lost_callback(move |_, _| {
+            lost.store(true, std::sync::atomic::Ordering::Release);
+        });
         let width = width.max(1);
         let height = height.max(1);
         let dimension_limit = device.limits().max_texture_dimension_2d;
@@ -110,14 +209,13 @@ impl WgpuRenderer {
                         sample_count,
                         alpha_mode,
                         options.surface_alpha_budget(),
-                        0,
+                        previous_alpha_bytes,
                     )
                     .map_err(RendererInitError::SurfaceAlphaStorage)?,
                 )
             } else {
                 None
             };
-        surface.configure(&device, &config);
         let PipelineResources {
             pipeline,
             target_pipeline,
@@ -150,10 +248,12 @@ impl WgpuRenderer {
             config.format,
             1,
         );
-        let mesh3d_renderer = Mesh3dRenderer::new(&device, config.format);
+
         let gpu_timing = gpu_timing::GpuTimingCollector::new(&device, &queue, options.gpu_timing());
 
+        surface.configure(&device, &config);
         Ok(Self {
+            device_lost,
             capture_state: super::capture::CaptureState::default(),
             renderer_identity: Arc::new(()),
             _instance: instance,
@@ -182,7 +282,7 @@ impl WgpuRenderer {
             image_renderer,
             screen_primitive_pipeline,
             target_screen_primitive_pipeline,
-            mesh3d_renderer,
+            mesh3d_renderer: LazyMesh3dRenderer::default(),
             gpu_timing,
             gpu_timing_requested: options.gpu_timing(),
             camera_uniform_buffer,

@@ -13,8 +13,9 @@ struct ImageUniform {
 
 struct ImageOut {
     @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) tint: vec4<f32>,
+    @location(0) @interpolate(perspective, center) texel: vec2<f32>,
+    @location(1) @interpolate(flat) tint: vec4<f32>,
+    @location(2) @interpolate(flat) bounds: vec4<f32>,
 };
 
 struct ImageInstance {
@@ -51,7 +52,9 @@ fn image_vs_main(@builtin(vertex_index) index: u32) -> ImageOut {
             1.0,
         );
     }
-    output.uv = mix(image.uv_rect.xy, image.uv_rect.zw, amount);
+    let region = image.uv_rect;
+    output.texel = region.xy + amount * region.zw;
+    output.bounds = vec4<f32>(region.xy + 0.5, region.xy + region.zw - 0.5);
     output.tint = image.tint;
     return output;
 }
@@ -74,12 +77,18 @@ fn image_batch_vs_main(
         0.0,
         1.0,
     );
-    output.uv = mix(instance.uv_rect.xy, instance.uv_rect.zw, amount);
+    let region = instance.uv_rect;
+    output.texel = region.xy + amount * region.zw;
+    output.bounds = vec4<f32>(region.xy + 0.5, region.xy + region.zw - 0.5);
     output.tint = instance.tint * image.tint;
     return output;
 }
 
 @fragment
 fn image_fs_main(input: ImageOut) -> @location(0) vec4<f32> {
-    return textureSample(image_texture, image_sampler, input.uv) * input.tint;
+    // Clamp after interpolation. Insetting the two vertices would shorten
+    // the first and last texels and change the scale across the whole quad.
+    let texel = clamp(input.texel, input.bounds.xy, input.bounds.zw);
+    let uv = texel / vec2<f32>(textureDimensions(image_texture));
+    return textureSample(image_texture, image_sampler, uv) * input.tint;
 }

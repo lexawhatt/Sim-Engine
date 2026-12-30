@@ -20,15 +20,7 @@ use config::select_surface_present_mode;
 const INITIAL_VERTEX_CAPACITY: usize = 4096;
 const PREFERRED_SAMPLE_COUNT: u32 = 4;
 const COLOR_MAP_LUT_SIZE: u32 = 256;
-// Stay inside the WGSL division accuracy domain and reject denormal geometric
-// operands. This deliberately narrow transform envelope is shared by every GPU path.
-const MAX_PORTABLE_SHADER_VALUE: f32 = f32::from_bits((247_u32) << 23); // 2^120
-
-fn is_portable_shader_source(value: f32) -> bool {
-    value.is_finite()
-        && value.abs() <= MAX_PORTABLE_SHADER_VALUE
-        && (value == 0.0 || value.abs() >= f32::MIN_POSITIVE)
-}
+use crate::portable::{MAX_PORTABLE_SHADER_VALUE, is_portable_shader_source};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -132,15 +124,7 @@ impl CompositeUniform {
     }
 }
 
-/// Scalar-field sampling mode used by heatmap rendering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ScalarFieldSampling {
-    /// Select one exact source texel for each output fragment.
-    #[default]
-    Nearest,
-    /// Bilinearly interpolate neighboring source texels in shader math.
-    Linear,
-}
+use crate::ScalarFieldSampling;
 
 impl ScalarFieldSampling {
     fn shader_value(self) -> u32 {
@@ -408,15 +392,6 @@ impl ParticleGpu {
             .all(is_portable_shader_source)
     }
 
-    fn projected_screen_bounds(self, camera: CameraUniform) -> Option<((f64, f64), (f64, f64))> {
-        let center = self.projected_screen_center_bounds(camera)?;
-        let radius = f64::from(self.radius);
-        Some((
-            shader_interval_sum_range([center.0, (-radius, radius)])?,
-            shader_interval_sum_range([center.1, (-radius, radius)])?,
-        ))
-    }
-
     fn projected_screen_center_bounds(
         self,
         camera: CameraUniform,
@@ -455,14 +430,15 @@ impl ParticleGpu {
         ))
     }
 
-    fn screen_bounds_intersect_viewport(
-        bounds: ((f64, f64), (f64, f64)),
-        viewport: LogicalViewport,
-    ) -> bool {
-        bounds.0.1 >= 0.0
-            && bounds.0.0 <= f64::from(viewport.width())
-            && bounds.1.1 >= 0.0
-            && bounds.1.0 <= f64::from(viewport.height())
+    // Replay exactly the first pass's exclusion rule. Expanding these center
+    // intervals with another rounded shader sum could include an already
+    // rejected near-edge particle and shift the uniform sample indices.
+    fn wholly_outside(self, center: ((f64, f64), (f64, f64)), viewport: LogicalViewport) -> bool {
+        let radius = f64::from(self.radius);
+        center.0.1 + radius < 0.0
+            || center.0.0 - radius > f64::from(viewport.width())
+            || center.1.1 + radius < 0.0
+            || center.1.0 - radius > f64::from(viewport.height())
     }
 
     fn validated_viewport_intersection(
@@ -480,11 +456,7 @@ impl ParticleGpu {
         let radius = f64::from(self.radius);
         let width = f64::from(viewport.width());
         let height = f64::from(viewport.height());
-        let wholly_outside = center.0.1 + radius < 0.0
-            || center.0.0 - radius > width
-            || center.1.1 + radius < 0.0
-            || center.1.0 - radius > height;
-        if wholly_outside {
+        if self.wholly_outside(center, viewport) {
             return Some(false);
         }
         // Every permitted dot/FMA association must leave a positive-area
@@ -547,8 +519,8 @@ impl ParticleGpu {
         // Validation precedes production culling. If this helper is called on
         // an invalid instance, keep it conservatively instead of silently
         // dropping geometry based on one CPU association of the shader dot.
-        self.projected_screen_bounds(camera)
-            .is_none_or(|bounds| Self::screen_bounds_intersect_viewport(bounds, viewport))
+        self.projected_screen_center_bounds(camera)
+            .is_none_or(|center| !self.wholly_outside(center, viewport))
     }
 }
 
@@ -684,7 +656,8 @@ impl PreparedScreenScene {
 pub struct WgpuRenderer {
     renderer_identity: Arc<()>,
     _instance: wgpu::Instance,
-    surface: wgpu::Surface<'static>,
+    surface: Arc<wgpu::Surface<'static>>,
+    device_lost: Arc<std::sync::atomic::AtomicBool>,
     _adapter: wgpu::Adapter,
     adapter_info: wgpu::AdapterInfo,
     device: wgpu::Device,
@@ -709,7 +682,7 @@ pub struct WgpuRenderer {
     composition_pipelines: CompositionPipelines,
     target_composition_pipelines: CompositionPipelines,
     image_renderer: ImageRenderer,
-    mesh3d_renderer: Mesh3dRenderer,
+    mesh3d_renderer: initialization::LazyMesh3dRenderer,
     gpu_timing: gpu_timing::GpuTimingCollector,
     capture_state: capture::CaptureState,
     gpu_timing_requested: bool,
@@ -1141,6 +1114,7 @@ fn visible_particle_instances(
         .collect())
 }
 
+#[cfg(test)]
 fn visible_particle_count(
     instances: &[ParticleGpu],
     camera: CameraUniform,
@@ -1183,6 +1157,7 @@ fn particle_idle_statistics(instance_count: usize) -> ParticleStatistics {
         culled: 0,
         budget_limited: 0,
         dropped: 0,
+        uploaded_instance_bytes: 0,
         rendered: 0,
     }
 }
@@ -1212,6 +1187,7 @@ fn particle_statistics_with_budget(
             .saturating_sub(visibility_checked)
             .saturating_add(visible.saturating_sub(selected)),
         dropped: 0,
+        uploaded_instance_bytes: 0,
         rendered,
     }
 }
@@ -1448,6 +1424,7 @@ fn restore_particle_field_resources(
         instance_capacity: source.instance_capacity,
         budget: source.budget,
         statistics: particle_idle_statistics(source.instances.len()),
+        selection: Default::default(),
     })
 }
 
@@ -1560,20 +1537,6 @@ fn scalar_value_range_extent(minimum: f32, maximum: f32) -> Option<f32> {
     (is_portable_shader_source(extent) && extent > 0.0).then_some(extent)
 }
 
-fn scalar_field_sources_are_portable(field: &ScalarField) -> bool {
-    if field
-        .values()
-        .iter()
-        .copied()
-        .any(|value| !is_portable_shader_source(value))
-    {
-        return false;
-    }
-    let (minimum, maximum) = field.value_range();
-    let extent = f64::from(maximum) - f64::from(minimum);
-    extent.is_finite() && extent <= f64::from(MAX_PORTABLE_SHADER_VALUE)
-}
-
 fn scalar_normalization_is_portable(
     texture: &ScalarFieldTexture,
     minimum: f32,
@@ -1586,10 +1549,7 @@ fn scalar_normalization_is_portable(
         return false;
     }
     let Some(numerator) = shader_interval_sum_range([
-        (
-            f64::from(texture.source_minimum),
-            f64::from(texture.source_maximum),
-        ),
+        texture.source_range.bounds(),
         (-f64::from(minimum), -f64::from(minimum)),
     ]) else {
         return false;
@@ -1775,30 +1735,6 @@ fn validate_scalar_field_texture_region(
     Ok(())
 }
 
-fn scalar_region_result_range(
-    field: &ScalarField,
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
-    values: &[f32],
-) -> (f32, f32) {
-    let mut minimum = f32::INFINITY;
-    let mut maximum = f32::NEG_INFINITY;
-    for row in 0..field.height() {
-        for column in 0..field.width() {
-            let value = if (x..x + width).contains(&column) && (y..y + height).contains(&row) {
-                values[(row - y) * width + (column - x)]
-            } else {
-                field.values()[row * field.width() + column]
-            };
-            minimum = minimum.min(value);
-            maximum = maximum.max(value);
-        }
-    }
-    (minimum, maximum)
-}
-
 fn create_scalar_field_texture_resources(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1806,19 +1742,15 @@ fn create_scalar_field_texture_resources(
     field: ScalarField,
 ) -> Result<ScalarFieldTexture, ScalarFieldTextureError> {
     validate_scalar_field_device_extent(device, &field)?;
-    if !scalar_field_sources_are_portable(&field) {
-        return Err(ScalarFieldTextureError::NonPortableValue);
-    }
+    let source_range = scalar_range::ScalarRange::for_field(&field)?;
     let field = compact_scalar_field_for_retention(field)?;
-    let (source_minimum, source_maximum) = field.value_range();
     let texture = create_scalar_field_texture(device, &field)?;
     upload_scalar_field_texture(queue, &texture, &field)?;
     Ok(ScalarFieldTexture {
         renderer_identity,
         texture,
         field,
-        source_minimum,
-        source_maximum,
+        source_range,
     })
 }
 
@@ -1939,9 +1871,11 @@ mod gpu_timing;
 mod image;
 mod initialization;
 mod mesh3d;
+mod particle_selection;
 mod particles;
 mod pipelines;
 mod scalar_fields;
+mod scalar_range;
 mod scenes;
 mod surface_alpha;
 pub use capture::{CaptureCorrelation, CaptureError, RenderTargetCapture};
@@ -1958,11 +1892,13 @@ pub use text::{
     PreparedTextError, TextAtlas2d, TextAtlasBudget, TextError, TextRun2d, TextUpdateReport,
 };
 mod visualization;
+pub use config::{
+    DeviceRecoveryStatus, RendererPresentMode, RendererSurfacePresentMode, WgpuRendererOptions,
+};
 use config::{
     MultisampleTarget, create_multisample_target, logical_to_physical_screen,
     physical_to_logical_screen, validate_scale_factor, validate_surface_dimensions,
 };
-pub use config::{RendererPresentMode, RendererSurfacePresentMode, WgpuRendererOptions};
 pub use diagnostics::RendererDiagnostics;
 pub use dynamic_mesh::{
     DynamicMesh2d, DynamicMeshBudget, DynamicMeshBudgetResource, DynamicMeshError,
@@ -1988,6 +1924,7 @@ pub use gpu_timing::{
 pub use image::{
     Image2d, ImageBatch2d, ImageBatchBudget, ImageBatchPlacement, ImageBatchUploadReport,
     ImageBudget, ImageError, ImageSampling, ImageSprite2d, ImageTexelRect, ImageUploadReport,
+    ImageVertex2d, TexturedPolygon2d, WorldSprite2d, WorldSpriteBatch2d,
 };
 use image::{ImageRenderer, ImageUniform};
 use mesh3d::Mesh3dRenderer;
@@ -2013,16 +1950,14 @@ pub use scalar_fields::{
 };
 pub use surface_alpha::{RendererSurfaceAlpha, RendererSurfaceAlphaMode};
 pub use targets::{RenderTarget2d, RenderTargetContentId, RenderTargetError, TrailBuffer2d};
-use tessellation::{
-    logical_viewport_scissor, offset_scissor, screen_clip_to_scissor, tessellate_scene,
-};
+use tessellation::{logical_viewport_scissor, tessellate_scene};
 use visualization::{CachedColorMap, CompositionPipelines};
 pub use visualization::{
     LayeredVisualizationError, LayeredVisualizationOptions, LayeredVisualizationReport,
 };
 
 #[cfg(test)]
-use tessellation::world_vertex;
+use tessellation::{screen_clip_to_scissor, world_vertex};
 
 #[cfg(test)]
 mod tests;

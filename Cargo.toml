@@ -1,6 +1,6 @@
 [package]
 name = "sim-engine"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
@@ -13,6 +13,7 @@ categories = ["graphics", "rendering", "science"]
 include = [
     "/src/**",
     "/examples/**",
+    "/tests/**",
     "/Cargo.toml",
     "/README.md",
     "/DOCUMENTATION.md",
@@ -48,84 +49,117 @@ winit = "0.30.12"
 [profile.dev]
 opt-level = 1
 
+# Tutorials and animated scenes
 [[example]]
-name = "demo"
+name = "first_frame"
 required-features = ["wgpu"]
 
 [[example]]
-name = "ui_demo"
+name = "archipelago"
 required-features = ["wgpu"]
 
 [[example]]
-name = "particle_cpu_benchmark"
-
-[[example]]
-name = "scene_construction_benchmark"
-
-[[example]]
-name = "rendering_benchmark_suite"
+name = "crystal_lattice"
 required-features = ["wgpu"]
 
 [[example]]
-name = "stroke_gallery"
+name = "solar_wind"
 required-features = ["wgpu"]
 
 [[example]]
-name = "star_remnant_stress"
-required-features = ["wgpu"]
-
-[[example]]
-name = "stereometry_3d"
-required-features = ["wgpu"]
-
-[[example]]
-name = "cylinder_derivation_3d"
-required-features = ["wgpu"]
-
-[[example]]
-name = "text_ui_updates"
+name = "seismograph"
 required-features = ["text"]
 
 [[example]]
-name = "text_shaping_benchmark"
-required-features = ["fonts"]
-
-[[example]]
-name = "mesh3d_scene_benchmark"
+name = "epicycles"
 required-features = ["wgpu"]
+
+# Native acceptance fixtures
+[[example]]
+name = "text_ui_updates"
+path = "examples/validation/text_ui_updates/main.rs"
+required-features = ["text"]
 
 [[example]]
 name = "materials_3d"
+path = "examples/validation/materials_3d/main.rs"
 required-features = ["wgpu"]
 
 [[example]]
 name = "lighting_3d"
+path = "examples/validation/lighting_3d/main.rs"
 required-features = ["wgpu"]
 
 [[example]]
 name = "texture_lifecycle_3d"
-required-features = ["wgpu"]
-
-[[example]]
-name = "frame_cache_benchmark"
-required-features = ["wgpu"]
-
-[[example]]
-name = "dense_scene_benchmark"
+path = "examples/validation/texture_lifecycle_3d/main.rs"
 required-features = ["wgpu"]
 
 [[example]]
 name = "editable_textured_3d"
+path = "examples/validation/editable_textured_3d/main.rs"
 required-features = ["wgpu"]
 
 [[example]]
 name = "layered_3d"
+path = "examples/validation/layered_3d/main.rs"
 required-features = ["wgpu"]
 
 [[example]]
 name = "transparent_overlay"
+path = "examples/validation/transparent_overlay/main.rs"
 required-features = ["text"]
 
 [[example]]
-name = "first_frame"
+name = "mapped_views"
+path = "examples/validation/mapped_views/main.rs"
+required-features = ["wgpu"]
+
+# Benchmarks
+[[example]]
+name = "dynamic_mesh_benchmark"
+path = "examples/benchmarks/dynamic_mesh_benchmark.rs"
+required-features = ["wgpu"]
+
+[[example]]
+name = "particle_cpu_benchmark"
+path = "examples/benchmarks/particle_cpu_benchmark/main.rs"
+
+[[example]]
+name = "scene_construction_benchmark"
+path = "examples/benchmarks/scene_construction_benchmark/main.rs"
+
+[[example]]
+name = "rendering_benchmark_suite"
+path = "examples/benchmarks/rendering_benchmark_suite/main.rs"
+required-features = ["wgpu"]
+
+[[example]]
+name = "star_remnant_stress"
+path = "examples/benchmarks/star_remnant_stress.rs"
+required-features = ["wgpu"]
+
+[[example]]
+name = "cylinder_derivation_3d"
+path = "examples/benchmarks/cylinder_derivation_3d.rs"
+required-features = ["wgpu"]
+
+[[example]]
+name = "text_shaping_benchmark"
+path = "examples/benchmarks/text_shaping_benchmark/main.rs"
+required-features = ["fonts"]
+
+[[example]]
+name = "mesh3d_scene_benchmark"
+path = "examples/benchmarks/mesh3d_scene_benchmark/main.rs"
+required-features = ["wgpu"]
+
+[[example]]
+name = "frame_cache_benchmark"
+path = "examples/benchmarks/frame_cache_benchmark/main.rs"
+required-features = ["wgpu"]
+
+[[example]]
+name = "dense_scene_benchmark"
+path = "examples/benchmarks/dense_scene_benchmark/main.rs"
 required-features = ["wgpu"]

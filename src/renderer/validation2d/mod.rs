@@ -636,42 +636,11 @@ pub(in crate::renderer) fn clip_triangle_has_stable_signed_area(
     area.0 >= minimum_magnitude || area.1 <= -minimum_magnitude
 }
 
-fn dynamic_vertex_clip_ranges(
+pub(in crate::renderer) fn dynamic_vertex_clip_ranges(
     vertex: DynamicGpu,
     uniform: CameraUniform,
 ) -> Option<[(f64, f64); 2]> {
-    let relative_x = shader_relative_component_bounds(
-        vertex.world_position[0],
-        vertex.world_position[0],
-        uniform.camera_center[0],
-        0.0,
-        0.0,
-    )?;
-    let relative_y = shader_relative_component_bounds(
-        vertex.world_position[1],
-        vertex.world_position[1],
-        uniform.camera_center[1],
-        0.0,
-        0.0,
-    )?;
-    let minimum = [relative_x.0, relative_y.0];
-    let maximum = [relative_x.1, relative_y.1];
-    let screen = [
-        shader_world_dot_range(
-            uniform.world_to_screen_x,
-            minimum,
-            maximum,
-            vertex.depth,
-            vertex.depth,
-        )?,
-        shader_world_dot_range(
-            uniform.world_to_screen_y,
-            minimum,
-            maximum,
-            vertex.depth,
-            vertex.depth,
-        )?,
-    ];
+    let screen = world_vertex_screen_ranges(vertex.world_position, vertex.depth, uniform)?;
     screen_ranges_to_clip(screen, uniform)
 }
 
@@ -713,42 +682,53 @@ pub(in crate::renderer) fn tessellated_vertex_base_screen_ranges(
     vertex: Vertex,
     uniform: CameraUniform,
 ) -> Option<[(f64, f64); 2]> {
+    let anchor = world_vertex_screen_ranges(vertex.world_position, vertex.depth, uniform)?;
+    offset_screen_ranges(
+        anchor,
+        Vec2::new(vertex.world_offset[0], vertex.world_offset[1]),
+        uniform,
+    )
+}
+
+pub(in crate::renderer) fn world_vertex_screen_ranges(
+    position: [f32; 2],
+    depth: f32,
+    uniform: CameraUniform,
+) -> Option<[(f64, f64); 2]> {
     let relative_x = shader_relative_component_bounds(
-        vertex.world_position[0],
-        vertex.world_position[0],
+        position[0],
+        position[0],
         uniform.camera_center[0],
         0.0,
         0.0,
     )?;
     let relative_y = shader_relative_component_bounds(
-        vertex.world_position[1],
-        vertex.world_position[1],
+        position[1],
+        position[1],
         uniform.camera_center[1],
         0.0,
         0.0,
     )?;
     let minimum = [relative_x.0, relative_y.0];
     let maximum = [relative_x.1, relative_y.1];
-    let world_offset = Vec2::new(vertex.world_offset[0], vertex.world_offset[1]);
+    Some([
+        shader_world_dot_range(uniform.world_to_screen_x, minimum, maximum, depth, depth)?,
+        shader_world_dot_range(uniform.world_to_screen_y, minimum, maximum, depth, depth)?,
+    ])
+}
+
+pub(in crate::renderer) fn offset_screen_ranges(
+    anchor: [(f64, f64); 2],
+    world_offset: Vec2,
+    uniform: CameraUniform,
+) -> Option<[(f64, f64); 2]> {
     Some([
         shader_interval_sum_range([
-            shader_world_dot_range(
-                uniform.world_to_screen_x,
-                minimum,
-                maximum,
-                vertex.depth,
-                vertex.depth,
-            )?,
+            anchor[0],
             shader_direction_dot_range(uniform.world_to_screen_x, world_offset, world_offset)?,
         ])?,
         shader_interval_sum_range([
-            shader_world_dot_range(
-                uniform.world_to_screen_y,
-                minimum,
-                maximum,
-                vertex.depth,
-                vertex.depth,
-            )?,
+            anchor[1],
             shader_direction_dot_range(uniform.world_to_screen_y, world_offset, world_offset)?,
         ])?,
     ])

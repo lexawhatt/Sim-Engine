@@ -31,7 +31,10 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: bash scripts/check_source_layout.sh
+      - run: bash scripts/check_source_layout.sh examples
+      - run: bash scripts/check_source_layout.sh tests
       - run: bash scripts/tests/release_snapshot_gate.sh
+      - run: bash scripts/tests/mapped_views_directory.sh
       - run: bash scripts/tests/dense_scene_handshake.sh
       - run: bash scripts/tests/dense_scene_semantics.sh
       - run: cargo test --all-targets --no-default-features
@@ -61,12 +64,14 @@ jobs:
         with:
           toolchain: 1.96.0
       - run: cargo test --doc --all-features
-      - run: python3 scripts/check_documentation.py
       - run: cargo test --doc --no-default-features
       - run: cargo test --doc --no-default-features --features fonts
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-default-features --no-deps
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-default-features --features fonts --no-deps
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
+      - run: python3 scripts/check_documentation.py --rustdoc --consumer --registry 0.6.1
+      - if: startsWith(github.ref, 'refs/tags/v')
+        run: python3 scripts/check_documentation.py --registry
       - name: Verify package boundary and archive
         run: |
           if cargo package --offline --list \

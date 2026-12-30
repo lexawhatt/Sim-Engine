@@ -32,15 +32,20 @@ impl WgpuRenderer {
     /// Renderer-owned dynamic mesh conversion capacity, separate from scene
     /// resources and `FrameCacheBudget`. Backend upload staging is excluded.
     pub fn mesh3d_update_scratch_bytes(&self) -> usize {
-        self.mesh3d_renderer.dynamic_scratch.capacity_bytes()
+        self.mesh3d_renderer
+            .initialized()
+            .map_or(0, |renderer| renderer.dynamic_scratch.capacity_bytes())
     }
 
     /// Releases retained dynamic conversion scratch without changing scene/GPU
     /// resources, returning the nominal CPU capacity released. Clear before
     /// requesting a smaller retained-scratch limit than a previous update used.
     pub fn clear_mesh3d_update_scratch(&mut self) -> usize {
-        let previous = std::mem::take(&mut self.mesh3d_renderer.dynamic_scratch);
-        previous.capacity_bytes()
+        self.mesh3d_renderer
+            .initialized_mut()
+            .map_or(0, |renderer| {
+                std::mem::take(&mut renderer.dynamic_scratch).capacity_bytes()
+            })
     }
 
     /// Updates only the selected scene object, reusing unique GPU buffer capacity.
@@ -72,7 +77,10 @@ impl WgpuRenderer {
             &self.device,
             &self.queue,
             &self.renderer_identity,
-            &mut self.mesh3d_renderer.dynamic_scratch,
+            &mut self
+                .mesh3d_renderer
+                .get_mut(&self.device, self.config.format)
+                .dynamic_scratch,
             scene,
             object_id,
             source,

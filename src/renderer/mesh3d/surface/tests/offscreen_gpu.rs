@@ -149,19 +149,17 @@ impl<'a> Fixture<'a> {
         let visible = scene.visible_object_count();
         let disabled_budget = budget.with_offscreen_surface_culling(false);
         let enabled_budget = budget.with_offscreen_surface_culling(true);
-        let checked = self
-            .enabled
-            .preflight_scene3d(
-                self.device,
-                &self.identity,
-                &self.target,
-                scene,
-                camera,
-                enabled_budget,
-            )
-            .unwrap_or_else(|error| panic!("{label}: immutable preflight: {error}"))
-            .1
-            .report;
+        let checked = Mesh3dRenderer::preflight_scene3d(
+            self.device,
+            &self.identity,
+            &self.target,
+            scene,
+            camera,
+            enabled_budget,
+        )
+        .unwrap_or_else(|error| panic!("{label}: immutable preflight: {error}"))
+        .1
+        .report;
         let disabled = self
             .disabled
             .render_scene3d(
@@ -286,18 +284,16 @@ impl<'a> Fixture<'a> {
         let mut expected = None;
         for enabled in [false, true] {
             let budget = budget.with_offscreen_surface_culling(enabled);
-            let checked = self
-                .enabled
-                .preflight_scene3d(
-                    self.device,
-                    &self.identity,
-                    &self.target,
-                    scene,
-                    camera,
-                    budget,
-                )
-                .err()
-                .unwrap();
+            let checked = Mesh3dRenderer::preflight_scene3d(
+                self.device,
+                &self.identity,
+                &self.target,
+                scene,
+                camera,
+                budget,
+            )
+            .err()
+            .unwrap();
             let renderer = if enabled {
                 &mut self.enabled
             } else {
@@ -753,19 +749,17 @@ fn material_order_and_strict(fixture: &mut Fixture<'_>, mesh: &RetainedMesh3d) {
             .unwrap();
     }
     let strict = Mesh3dRenderBudget::default();
-    let counts = fixture
-        .disabled
-        .preflight_scene3d(
-            fixture.device,
-            &fixture.identity,
-            &fixture.target,
-            &scene,
-            camera(false, 0.0),
-            strict,
-        )
-        .unwrap()
-        .1
-        .report;
+    let counts = Mesh3dRenderer::preflight_scene3d(
+        fixture.device,
+        &fixture.identity,
+        &fixture.target,
+        &scene,
+        camera(false, 0.0),
+        strict,
+    )
+    .unwrap()
+    .1
+    .report;
     assert!(counts.generated_vertex_count() > 0);
     let exact = Mesh3dRenderBudget::new(
         counts.generated_vertex_count(),
@@ -973,7 +967,8 @@ fn invalid_outside_sources(fixture: &mut Fixture<'_>, mesh: &RetainedMesh3d) {
         error.surface_reason(),
         Some(Mesh3dSurfaceError::NormalTransform)
     );
-    assert_eq!(error.source_vertex_index(), Some(0));
+    assert_eq!(error.source_triangle_index(), Some(0));
+    assert_eq!(error.source_vertex_index(), None);
 
     let mut vertices = mesh.source().vertices().to_vec();
     vertices.push(point([f32::MIN_POSITIVE, 0.0, 0.0]));

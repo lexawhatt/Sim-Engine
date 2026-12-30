@@ -161,10 +161,12 @@ fn encode_ready_item<'pass, const DEDUPLICATE: bool>(
             viewport,
             ..
         } => {
-            if *visible_count == 0 || viewport.item_clipped_out {
+            if *visible_count == 0 {
                 return;
             }
-            let scissor = viewport.item_clip.unwrap_or(viewport.scissor);
+            let Some(scissor) = viewport.scissor else {
+                return;
+            };
             pass.set_pipeline(renderer.particle_pipeline);
             pass.set_bind_group(0, &binding.bind_group, &[]);
             state.vertex_buffer(pass, 0, renderer.particle_unit_buffer);
@@ -173,20 +175,31 @@ fn encode_ready_item<'pass, const DEDUPLICATE: bool>(
             pass.draw(0..6, 0..*visible_count as u32);
         }
         ReadyItem::Scalar { viewport, .. } => {
-            if viewport.item_clipped_out {
+            let Some(scissor) = viewport.scissor else {
                 return;
-            }
-            let scissor = viewport.item_clip.unwrap_or(viewport.scissor);
+            };
             pass.set_pipeline(renderer.heatmap_pipeline);
             pass.set_bind_group(0, &binding.bind_group, &[]);
             state.scissor(pass, scissor);
             pass.draw(0..6, 0..1);
         }
-        ReadyItem::Image { viewport, .. } => {
-            if viewport.item_clipped_out {
+        ReadyItem::Mapped { draw, viewport, .. } => {
+            if draw.geometry.count() == 0 {
                 return;
             }
-            let scissor = viewport.item_clip.unwrap_or(viewport.scissor);
+            let Some(scissor) = viewport.scissor else {
+                return;
+            };
+            pass.set_pipeline(&renderer.image_renderer.mapped_pipeline);
+            pass.set_bind_group(0, &binding.bind_group, &[]);
+            state.vertex_buffer(pass, 0, &draw.geometry.buffer);
+            state.scissor(pass, scissor);
+            pass.draw(0..draw.vertices(), 0..draw.geometry.count() as u32);
+        }
+        ReadyItem::Image { viewport, .. } => {
+            let Some(scissor) = viewport.scissor else {
+                return;
+            };
             pass.set_pipeline(&renderer.image_renderer.pipeline);
             pass.set_bind_group(0, &binding.bind_group, &[]);
             state.scissor(pass, scissor);
@@ -212,10 +225,9 @@ fn encode_ready_item<'pass, const DEDUPLICATE: bool>(
             viewport,
             ..
         } => {
-            if viewport.item_clipped_out {
+            let Some(scissor) = viewport.scissor else {
                 return;
-            }
-            let scissor = viewport.item_clip.unwrap_or(viewport.scissor);
+            };
             pass.set_pipeline(renderer.composition_pipelines.pipeline(*blend_mode));
             pass.set_bind_group(0, &binding.bind_group, &[]);
             state.scissor(pass, scissor);
@@ -268,24 +280,15 @@ pub(in crate::renderer) fn encode_screen_primitives<'pass>(
     width: u32,
     height: u32,
 ) {
-    let Some(scissor) = crate::renderer::logical_viewport_scissor(
-        region.origin().to_vec2(),
+    let Some(viewport) = super::ResolvedViewport::new(
         region.viewport(),
+        region.origin().to_vec2(),
+        item_clip,
         scale,
         width,
         height,
     ) else {
         return;
-    };
-    let clip = item_clip
-        .and_then(|clip| crate::renderer::screen_clip_to_scissor(clip, region.viewport(), scale))
-        .and_then(|clip| crate::renderer::offset_scissor(clip, scissor));
-    let viewport = super::ResolvedViewport {
-        viewport: region.viewport(),
-        origin: region.origin().to_vec2(),
-        scissor,
-        item_clip: clip,
-        item_clipped_out: item_clip.is_some() && clip.is_none(),
     };
     encode_geometry(
         pass,
@@ -315,7 +318,10 @@ fn encode_image_batch<'pass, const DEDUPLICATE: bool>(
     scale_factor: f32,
     state: &mut PassState<'pass, DEDUPLICATE>,
 ) {
-    if batch.sprite_count() == 0 || viewport.item_clipped_out {
+    let Some(scissor) = viewport.scissor else {
+        return;
+    };
+    if batch.sprite_count() == 0 {
         return;
     }
     pass.set_pipeline(&renderer.batch_pipeline);
@@ -329,7 +335,7 @@ fn encode_image_batch<'pass, const DEDUPLICATE: bool>(
             }
         }
     } else {
-        state.scissor(pass, viewport.item_clip.unwrap_or(viewport.scissor));
+        state.scissor(pass, scissor);
         pass.draw(0..6, 0..batch.sprite_count() as u32);
     }
 }
@@ -349,25 +355,15 @@ pub(in crate::renderer) fn encode_glyph_batch_for_test<'pass>(
     width: u32,
     height: u32,
 ) {
-    let origin = region.origin().to_vec2();
-    let viewport = region.viewport();
-    let scissor =
-        super::logical_viewport_scissor(origin, viewport, scale_factor, width, height).unwrap();
-    let (item_clip, item_clipped_out) = match item_clip {
-        Some(clip) => {
-            let resolved = super::screen_clip_to_scissor(clip, viewport, scale_factor)
-                .and_then(|clip| super::offset_scissor(clip, scissor));
-            (resolved, resolved.is_none())
-        }
-        None => (None, false),
-    };
-    let viewport = super::ResolvedViewport {
-        viewport,
-        origin,
-        scissor,
+    let viewport = super::ResolvedViewport::new(
+        region.viewport(),
+        region.origin().to_vec2(),
         item_clip,
-        item_clipped_out,
-    };
+        scale_factor,
+        width,
+        height,
+    )
+    .unwrap();
     encode_image_batch(
         pass,
         renderer,

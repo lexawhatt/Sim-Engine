@@ -58,18 +58,20 @@ if [[ ${1:-} == --controller ]]; then
     exit 0
 fi
 
-if [[ $# != 1 || -e "$1" ]]; then
+if [[ $# != 1 || -z "$1" ]]; then
     echo "Usage: $0 NEW_EVIDENCE_DIRECTORY (must not already exist)" >&2
     exit 2
 fi
+out=$(realpath -ms -- "$1")
+mkdir -p -- "$(dirname -- "$out")"
+mkdir -- "$out" || { echo "expected a new evidence directory: $out" >&2; exit 2; }
+out=$(cd -- "$out" && pwd -P)
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$project_root"
 for command in cargo python3 timeout dbus-run-session kwin_wayland kscreen-doctor qdbus6; do
     command -v "$command" >/dev/null || { echo "missing prerequisite: $command" >&2; exit 1; }
 done
 : "${SIM_ENGINE_REQUIRED_ADAPTER_PCI_BUS_ID:?pin the physical adapter for this native check}"
-mkdir -p "$1"
-out=$(cd "$1" && pwd)
 export SIM_ALPHA_EVIDENCE="$out"
 export WGPU_BACKEND=vulkan
 build_profile=debug
@@ -83,7 +85,10 @@ export SIM_ALPHA_BINARY="${CARGO_TARGET_DIR:-$project_root/target}/$build_profil
 SIM_ALPHA_BINARY=$(realpath -m "$SIM_ALPHA_BINARY")
 export SIM_ALPHA_BINARY
 capture_source_manifest() {
-    git ls-files --cached --others --exclude-standard -- src examples scripts Cargo.toml Cargo.lock README.md DOCUMENTATION.md CHANGELOG.md | sort -u | xargs sha256sum
+    git ls-files --cached --others --exclude-standard -z -- src examples scripts tests Cargo.toml Cargo.lock README.md DOCUMENTATION.md CHANGELOG.md |
+        sort -zu | while IFS= read -r -d '' file; do
+            if [[ -f "$file" ]]; then printf '%s\0' "$file"; fi
+        done | xargs -0 -r sha256sum
 }
 git rev-parse HEAD > "$out/base-revision.txt"
 git status --short > "$out/working-state.txt"

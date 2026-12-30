@@ -2,7 +2,7 @@
 
 use super::{
     Arc, BlendMode, Color, CompositeUniform, Duration, Error, Instant, RenderReport, RenderStatus,
-    RendererFrameError, RendererSurfaceStatus, TessellationStats, WgpuRenderer, fmt,
+    RendererFrameError, TessellationStats, WgpuRenderer, fmt, initialization::SurfaceAcquisition,
     premultiplied_wgpu_color, prepared_scene_belongs_to, render_report,
     render_target_allocation_bytes,
 };
@@ -345,12 +345,11 @@ impl WgpuRenderer {
         frame_started_at: Instant,
     ) -> Result<RenderReport, RendererFrameError> {
         let acquire_started_at = Instant::now();
-        let surface_texture = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            wgpu::CurrentSurfaceTexture::Timeout => {
+        let surface_texture = match self.acquire_surface()? {
+            SurfaceAcquisition::Acquired(texture) => texture,
+            SurfaceAcquisition::Skipped(status) => {
                 return Ok(render_report(
-                    RenderStatus::Skipped(RendererSurfaceStatus::Timeout),
+                    RenderStatus::Skipped(status),
                     Duration::ZERO,
                     Duration::ZERO,
                     Duration::ZERO,
@@ -360,43 +359,6 @@ impl WgpuRenderer {
                     false,
                     true,
                     TessellationStats::default(),
-                ));
-            }
-            wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(render_report(
-                    RenderStatus::Skipped(RendererSurfaceStatus::Occluded),
-                    Duration::ZERO,
-                    Duration::ZERO,
-                    Duration::ZERO,
-                    acquire_started_at.elapsed(),
-                    Duration::ZERO,
-                    frame_started_at.elapsed(),
-                    false,
-                    true,
-                    TessellationStats::default(),
-                ));
-            }
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                let _ = self.resize(self.config.width, self.config.height);
-                return Ok(render_report(
-                    RenderStatus::Skipped(RendererSurfaceStatus::Outdated),
-                    Duration::ZERO,
-                    Duration::ZERO,
-                    Duration::ZERO,
-                    acquire_started_at.elapsed(),
-                    Duration::ZERO,
-                    frame_started_at.elapsed(),
-                    false,
-                    true,
-                    TessellationStats::default(),
-                ));
-            }
-            wgpu::CurrentSurfaceTexture::Lost => {
-                return Err(RendererFrameError::Surface(RendererSurfaceStatus::Lost));
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                return Err(RendererFrameError::Surface(
-                    RendererSurfaceStatus::Validation,
                 ));
             }
         };

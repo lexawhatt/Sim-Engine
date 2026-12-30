@@ -3,18 +3,15 @@ use crate::renderer::frame::*;
 use crate::renderer::*;
 
 fn viewport() -> ResolvedViewport {
-    ResolvedViewport {
-        viewport: LogicalViewport::new(1280.0, 720.0).unwrap(),
-        origin: Vec2::ZERO,
-        scissor: ScissorRect {
-            x: 0,
-            y: 0,
-            width: 1280,
-            height: 720,
-        },
-        item_clip: None,
-        item_clipped_out: false,
-    }
+    ResolvedViewport::new(
+        LogicalViewport::new(1280.0, 720.0).unwrap(),
+        Vec2::ZERO,
+        None,
+        1.0,
+        1280,
+        720,
+    )
+    .unwrap()
 }
 
 fn panel(offset: f32) -> Scene {
@@ -122,10 +119,6 @@ impl<'a> Frame<'a> {
             );
             assert_eq!(left.viewport.scissor, right.viewport.scissor);
             assert_eq!(left.viewport.item_clip, right.viewport.item_clip);
-            assert_eq!(
-                left.viewport.item_clipped_out,
-                right.viewport.item_clipped_out
-            );
             assert_eq!(left.batches.len(), right.batches.len());
             for (left, right) in left.batches.iter().zip(&right.batches) {
                 let left_vertices = &self.vertices
@@ -152,6 +145,7 @@ fn cached_streaming_does_not_charge_generation_or_validation_twice() {
     let started = std::time::Instant::now();
     frame.push(&scene, uniform, region, Some(&mut proofs));
     let first = proofs.preparation;
+    assert_eq!(first.streaming_geometry_checks(), 1);
     assert!(first.total() <= started.elapsed());
     assert!(first.tessellation() > std::time::Duration::ZERO);
     assert!(first.geometry_validation() > std::time::Duration::ZERO);
@@ -165,6 +159,7 @@ fn cached_streaming_does_not_charge_generation_or_validation_twice() {
     let mut changed = uniform;
     changed.camera_center[0] += 1.0;
     frame.push(&scene, changed, region, Some(&mut proofs));
+    assert_eq!(proofs.preparation.streaming_geometry_checks(), 2);
     assert!(proofs.preparation.tessellation() > first.tessellation());
     assert!(proofs.preparation.geometry_validation() > first.geometry_validation());
     assert!(proofs.preparation.total() <= started.elapsed());
@@ -178,17 +173,21 @@ fn repeated_streaming_matches_uncached_bytes_order_clips_and_accounting() {
     let mut baseline = Frame::default();
     let mut cached = Frame::default();
     let mut proofs = StreamingSceneProofs::default();
-    let mut region = viewport();
+    let region = viewport();
     let uniform = CameraUniform::new(Camera2d::default(), region.viewport).unwrap();
     for index in 0..40 {
         // Source batch clips and per-item clip/scissor must remain independent.
-        region.item_clipped_out = index % 4 == 0;
-        region.item_clip = (index % 2 == 0).then_some(ScissorRect {
-            x: index,
-            y: 1,
-            width: 100,
-            height: 80,
+        let item_clip = (index % 2 == 0).then(|| {
+            let x = if index % 4 == 0 { 1290.0 } else { index as f32 };
+            ScreenClipRect::from_min_size(
+                LogicalScreenPosition::new(x, 1.0),
+                crate::LogicalScreenVector::new(100.0, 80.0),
+            )
+            .unwrap()
         });
+        let region =
+            ResolvedViewport::new(region.viewport, region.origin, item_clip, 1.0, 1280, 720)
+                .unwrap();
         let source = [&scene, &other, &empty][index as usize % 3];
         baseline.push(source, uniform, region, None);
         cached.push(source, uniform, region, Some(&mut proofs));

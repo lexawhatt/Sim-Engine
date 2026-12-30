@@ -138,11 +138,11 @@ fn frame_statistics_group_sources_and_retained_memory_without_changing_budgets()
 fn repeated_retained_references_count_each_allocation_once() {
     let first = RetainedResourceKey {
         address: 0x1000,
-        class: 3,
+        class: ResourceClass::PreparedBuffer,
     };
     let second = RetainedResourceKey {
         address: 0x2000,
-        class: 7,
+        class: ResourceClass::Image,
     };
     let resources = [
         RetainedResourceAccounting::new(first, 128, 256, 0),
@@ -224,23 +224,29 @@ fn frame_items_sort_stably_by_order_then_insertion() {
     let scene = Scene::new(Color::BLACK).unwrap();
     let camera = Camera2d::default();
     let mut items = [
-        FrameItem::Scene {
-            scene: &scene,
-            camera,
+        FrameItem {
             options: FramePassOptions::new(4),
             insertion: 0,
+            payload: FramePayload::Scene {
+                scene: &scene,
+                camera,
+            },
         },
-        FrameItem::Scene {
-            scene: &scene,
-            camera,
+        FrameItem {
             options: FramePassOptions::new(-1),
             insertion: 1,
+            payload: FramePayload::Scene {
+                scene: &scene,
+                camera,
+            },
         },
-        FrameItem::Scene {
-            scene: &scene,
-            camera,
+        FrameItem {
             options: FramePassOptions::new(4),
             insertion: 2,
+            payload: FramePayload::Scene {
+                scene: &scene,
+                camera,
+            },
         },
     ];
     items.sort_unstable_by_key(FrameItem::sort_key);
@@ -264,18 +270,7 @@ fn late_streaming_transform_rejection_rolls_back_appended_vertices() {
     let viewport = LogicalViewport::new(64.0, 64.0).unwrap();
     let camera = Camera2d::new(Vec2::ZERO, 1.0e10).unwrap();
     let uniform = CameraUniform::new_in_region(camera, viewport, Vec2::ZERO, viewport).unwrap();
-    let resolved = ResolvedViewport {
-        viewport,
-        origin: Vec2::ZERO,
-        scissor: ScissorRect {
-            x: 0,
-            y: 0,
-            width: 64,
-            height: 64,
-        },
-        item_clip: None,
-        item_clipped_out: false,
-    };
+    let resolved = ResolvedViewport::new(viewport, Vec2::ZERO, None, 1.0, 64, 64).unwrap();
     let mut vertices = Vec::new();
     let mut ready = Vec::new();
     let mut statistics = FrameStatistics::default();
@@ -316,18 +311,7 @@ fn streaming_screen_scene_rejects_generated_subnormal_geometry() {
         .unwrap();
     let camera = screen_camera(viewport).unwrap();
     let uniform = CameraUniform::new_in_region(camera, viewport, Vec2::ZERO, viewport).unwrap();
-    let resolved = ResolvedViewport {
-        viewport,
-        origin: Vec2::ZERO,
-        scissor: ScissorRect {
-            x: 0,
-            y: 0,
-            width: 64,
-            height: 64,
-        },
-        item_clip: None,
-        item_clipped_out: false,
-    };
+    let resolved = ResolvedViewport::new(viewport, Vec2::ZERO, None, 1.0, 64, 64).unwrap();
     let mut vertices = Vec::new();
     let mut ready = Vec::new();
     let mut statistics = FrameStatistics::default();
@@ -368,7 +352,7 @@ fn scissor_intersection_rejects_disjoint_rectangles() {
         height: 8,
     };
     assert_eq!(
-        intersect_scissors(first, overlapping),
+        first.intersection(overlapping),
         Some(ScissorRect {
             x: 8,
             y: 10,
@@ -376,18 +360,79 @@ fn scissor_intersection_rejects_disjoint_rectangles() {
             height: 2,
         })
     );
-    assert_eq!(
-        intersect_scissors(
-            first,
-            ScissorRect {
-                x: 10,
-                y: 3,
-                width: 2,
-                height: 2,
-            }
-        ),
-        None
-    );
+    // Touching and separated intervals are both empty on either axis.
+    for (x, y) in [(10, 3), (11, 3), (2, 12), (2, 13)] {
+        let other = ScissorRect {
+            x,
+            y,
+            width: 2,
+            height: 2,
+        };
+        assert_eq!(first.intersection(other), None);
+        assert_eq!(other.intersection(first), None);
+    }
+    let inside = ScissorRect {
+        x: 4,
+        y: 5,
+        width: 5,
+        height: 3,
+    };
+    assert_eq!(first.intersection(inside), Some(inside));
+    assert_eq!(inside.intersection(first), Some(inside));
+}
+
+#[test]
+fn positioned_scissor_rounds_absolute_clip_boundaries_once() {
+    let origin = Vec2::new(3.0, 5.0);
+    let viewport = LogicalViewport::new(8.0, 8.0).unwrap();
+    let clip = |min, max| {
+        ScreenClipRect::new(
+            LogicalScreenPosition::new(min, min),
+            LogicalScreenPosition::new(max, max),
+        )
+        .unwrap()
+    };
+    for (scale, expected) in [
+        (1.0, [5, 7, 7, 9]),
+        (1.25, [6, 8, 9, 12]),
+        (1.5, [7, 10, 11, 14]),
+        (2.0, [10, 14, 14, 18]),
+    ] {
+        let scissor = logical_viewport_scissor(origin, viewport, scale, 30, 30).unwrap();
+        let resolve = |item| ResolvedViewport::new(viewport, origin, item, scale, 30, 30).unwrap();
+        let resolved = resolve(None);
+        assert_eq!(resolve(Some(clip(0.0, 8.0))).scissor, Some(scissor));
+        assert_eq!(resolve(Some(clip(-1.0, 10.0))).scissor, Some(scissor));
+        assert_eq!(resolve(Some(clip(8.0, 9.0))).scissor, None);
+        assert_eq!(
+            effective_scissor(resolved, Some(clip(0.0, 8.0)), scale),
+            Some(scissor)
+        );
+        let actual = effective_scissor(resolved, Some(clip(2.0, 4.0)), scale).unwrap();
+        assert_eq!(
+            [
+                actual.x,
+                actual.y,
+                actual.x + actual.width,
+                actual.y + actual.height
+            ],
+            expected
+        );
+        let inner = resolve(Some(clip(2.0, 4.0)));
+        assert_eq!(inner.scissor, Some(actual));
+        assert_eq!(
+            effective_scissor(inner, Some(clip(0.0, 8.0)), scale),
+            Some(actual)
+        );
+        for end in [1.99, 2.0] {
+            // Both clips can cover the same pixel after outward rounding.
+            assert_eq!(effective_scissor(inner, Some(clip(0.0, end)), scale), None);
+            assert_eq!(
+                effective_scissor(resolve(Some(clip(0.0, end))), Some(clip(2.0, 4.0)), scale),
+                None
+            );
+        }
+    }
 }
 
 #[test]

@@ -247,16 +247,15 @@ pub(super) fn assert_gpu_normals(
             ),
         )
         .unwrap();
-    let (_, frame) = renderer
-        .preflight_scene3d(
-            device,
-            &identity,
-            &target,
-            &scene,
-            camera(),
-            Mesh3dRenderBudget::default(),
-        )
-        .unwrap();
+    let (_, frame) = Mesh3dRenderer::preflight_scene3d(
+        device,
+        &identity,
+        &target,
+        &scene,
+        camera(),
+        Mesh3dRenderBudget::default(),
+    )
+    .unwrap();
     let generated = frame.report.generated_vertex_count();
     assert!(generated > 0);
     assert_eq!(
@@ -298,7 +297,8 @@ pub(super) fn assert_gpu_normals(
         .render_scene3d(device, queue, &identity, &target, &scene, camera(), native)
         .err()
         .unwrap();
-    assert_eq!(error.source_vertex_index(), Some(0));
+    assert_eq!(error.source_triangle_index(), Some(0));
+    assert_eq!(error.source_vertex_index(), None);
     assert_eq!(
         error.surface_reason(),
         Some(Mesh3dSurfaceError::NormalTransform)

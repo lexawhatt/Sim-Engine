@@ -70,6 +70,65 @@ fn flat_rectangle_emits_every_fan_sector() {
 }
 
 #[test]
+fn maximum_radius_rounded_fills_have_one_tangent_per_shared_arc_endpoint() {
+    let viewport = LogicalViewport::new(1280.0, 760.0).unwrap();
+    let camera = screen_camera(viewport).unwrap();
+    let uniform = CameraUniform::new(camera, viewport).unwrap();
+    for (top, width, height, radius, straight_edges) in [
+        (499.6, 210.0, 34.0, 17.0, 2),
+        (499.6, 34.0, 210.0, 17.0, 2),
+        (499.5, 34.0, 34.0, 17.0, 0),
+        (499.5, 34.0, 34.0, 100.0, 0),
+        (499.6, 210.0, 34.0, 16.0, 4),
+    ] {
+        let mut screen = ScreenScene::new(Color::BLACK).unwrap();
+        screen
+            .try_rect(
+                LogicalScreenPosition::new(151.0, top),
+                LogicalScreenVector::new(width, height),
+                crate::LogicalPixels::new(radius).unwrap(),
+                ShapeStyle::filled(Color::WHITE.with_alpha(0.5)),
+            )
+            .unwrap();
+        let (vertices, batches) = tessellate_for_test(screen.as_scene());
+        assert_eq!(vertices.len(), (4 * CORNER_SEGMENTS + straight_edges) * 3);
+        assert_eq!(batches.len(), 1);
+        assert!(
+            geometry_is_safe_for(
+                GeometryExtents::from_vertices(&vertices),
+                GeometryValidationSource::Tessellated(&vertices),
+                uniform,
+            ),
+            "{width}x{height}, radius {radius}"
+        );
+        for (index, triangle) in vertices.chunks_exact(3).enumerate() {
+            // Reuse the same shader inputs at both sides of every seam.
+            let next = vertices[(index * 3 + 4) % vertices.len()];
+            assert_eq!(triangle[2].world_position, next.world_position);
+            assert_eq!(triangle[2].world_offset, next.world_offset);
+            let project = |vertex| vertex_screen_position(vertex, camera, viewport);
+            let a = project(triangle[1]) - project(triangle[0]);
+            let b = project(triangle[2]) - project(triangle[0]);
+            assert!(a.x * b.y - a.y * b.x < 0.0);
+        }
+    }
+}
+
+#[test]
+fn rounded_fill_preserves_distinct_subpixel_straight_edges() {
+    let mut scene = Scene::new(Color::BLACK).unwrap();
+    scene
+        .try_rect(
+            Rect::from_center_size(Vec2::ZERO, Vec2::splat(34.0)),
+            17.0_f32.next_down(),
+            ShapeStyle::filled(Color::WHITE),
+        )
+        .unwrap();
+    let (vertices, _) = tessellate_for_test(&scene);
+    assert_eq!(vertices.len(), 4 * (CORNER_SEGMENTS + 1) * 3);
+}
+
+#[test]
 fn projected_circle_follows_camera_tilt() {
     let Ok(mut camera) = Camera2d::new(Vec2::ZERO, 2.0) else {
         panic!("test camera should be valid");

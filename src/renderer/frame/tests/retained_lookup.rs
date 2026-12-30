@@ -3,7 +3,7 @@
 use super::*;
 use std::{collections::HashSet, hint::black_box, time::Instant};
 
-type Key = (usize, u8);
+type Key = (usize, ResourceClass);
 
 fn key(value: RetainedResourceKey) -> Key {
     (value.address, value.class)
@@ -97,7 +97,7 @@ fn groups(count: usize, order: &str) -> Vec<[RetainedResourceAccounting; 3]> {
                 RetainedResourceAccounting::new(
                     RetainedResourceKey {
                         address: 1,
-                        class: 7,
+                        class: ResourceClass::Image,
                     },
                     4,
                     0,
@@ -106,7 +106,7 @@ fn groups(count: usize, order: &str) -> Vec<[RetainedResourceAccounting; 3]> {
                 RetainedResourceAccounting::new(
                     RetainedResourceKey {
                         address: 2,
-                        class: 9,
+                        class: ResourceClass::GlyphAtlas,
                     },
                     32,
                     0,
@@ -115,7 +115,7 @@ fn groups(count: usize, order: &str) -> Vec<[RetainedResourceAccounting; 3]> {
                 RetainedResourceAccounting::new(
                     RetainedResourceKey {
                         address: index + 3,
-                        class: 10,
+                        class: ResourceClass::GlyphRun,
                     },
                     3072,
                     1024,

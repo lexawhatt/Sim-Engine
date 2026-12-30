@@ -192,18 +192,7 @@ fn geometry(index: usize, generation: usize) -> ReadyItem<'static> {
         vertex_count: 0,
         batches: Vec::new(),
         camera_uniform: CameraUniform::new(camera, viewport).unwrap(),
-        viewport: ResolvedViewport {
-            viewport,
-            origin: Vec2::ZERO,
-            scissor: ScissorRect {
-                x: 0,
-                y: 0,
-                width: 64,
-                height: 64,
-            },
-            item_clip: None,
-            item_clipped_out: false,
-        },
+        viewport: ResolvedViewport::new(viewport, Vec2::ZERO, None, 1.0, 64, 64).unwrap(),
     })
 }
 

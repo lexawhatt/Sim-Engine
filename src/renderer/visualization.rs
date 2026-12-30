@@ -1,8 +1,8 @@
 use super::{
     BlendMode, COLOR_MAP_LUT_SIZE, Camera2d, Color, ColorMap, CompositeUniform, Duration, Error,
     HeatmapUniform, Instant, ParticleField2d, ParticleStatistics, RenderReport, RenderStatus,
-    RenderTarget2d, RendererFrameError, RendererFrameMetrics, RendererSurfaceStatus,
-    ScalarFieldSampling, ScalarFieldTexture, TessellationStats, WgpuRenderer, fmt,
+    RenderTarget2d, RendererFrameError, RendererFrameMetrics, ScalarFieldSampling,
+    ScalarFieldTexture, TessellationStats, WgpuRenderer, fmt, initialization::SurfaceAcquisition,
     premultiplied_wgpu_color, render_report, scalar_normalization_is_portable,
     scalar_value_range_extent,
 };
@@ -297,7 +297,7 @@ impl WgpuRenderer {
 
         // Particle validation and all fallible host reservation complete before
         // any heatmap cache or queue mutation.
-        let preparation = self
+        let mut preparation = self
             .prepare_particle_draw(particles, *camera)
             .map_err(|error| match error {
                 RendererFrameError::InvalidGeometryTransform => {
@@ -308,13 +308,15 @@ impl WgpuRenderer {
         let preparation_duration = preparation_started_at.elapsed();
 
         let acquire_started_at = Instant::now();
-        let surface_texture = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            wgpu::CurrentSurfaceTexture::Timeout => {
+        let surface_texture = match self
+            .acquire_surface()
+            .map_err(LayeredVisualizationError::Frame)?
+        {
+            SurfaceAcquisition::Acquired(texture) => texture,
+            SurfaceAcquisition::Skipped(status) => {
                 particles.statistics = preparation.statistics;
                 return Ok(skipped_layered_report(layered_report(
-                    RenderStatus::Skipped(RendererSurfaceStatus::Timeout),
+                    RenderStatus::Skipped(status),
                     preparation_duration,
                     Duration::ZERO,
                     Duration::ZERO,
@@ -322,46 +324,11 @@ impl WgpuRenderer {
                     Duration::ZERO,
                     frame_started_at.elapsed(),
                 )));
-            }
-            wgpu::CurrentSurfaceTexture::Occluded => {
-                particles.statistics = preparation.statistics;
-                return Ok(skipped_layered_report(layered_report(
-                    RenderStatus::Skipped(RendererSurfaceStatus::Occluded),
-                    preparation_duration,
-                    Duration::ZERO,
-                    Duration::ZERO,
-                    acquire_started_at.elapsed(),
-                    Duration::ZERO,
-                    frame_started_at.elapsed(),
-                )));
-            }
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                let _ = self.resize(self.config.width, self.config.height);
-                particles.statistics = preparation.statistics;
-                return Ok(skipped_layered_report(layered_report(
-                    RenderStatus::Skipped(RendererSurfaceStatus::Outdated),
-                    preparation_duration,
-                    Duration::ZERO,
-                    Duration::ZERO,
-                    acquire_started_at.elapsed(),
-                    Duration::ZERO,
-                    frame_started_at.elapsed(),
-                )));
-            }
-            wgpu::CurrentSurfaceTexture::Lost => {
-                return Err(LayeredVisualizationError::Frame(
-                    RendererFrameError::Surface(RendererSurfaceStatus::Lost),
-                ));
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                return Err(LayeredVisualizationError::Frame(
-                    RendererFrameError::Surface(RendererSurfaceStatus::Validation),
-                ));
             }
         };
         let surface_acquire = acquire_started_at.elapsed();
         let (particle_upload, camera_uniform_upload) =
-            self.upload_particle_draw(particles, preparation);
+            self.upload_particle_draw(particles, &mut preparation);
         let upload_started_at = Instant::now();
         let color_map_view = self.color_map_view(color_map);
         let scalar_view = scalar

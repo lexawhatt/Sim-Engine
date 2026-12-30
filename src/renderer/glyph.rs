@@ -520,7 +520,9 @@ impl WgpuRenderer {
     ///
     /// Reusing an identity requires the same rectangle. Changing atlas packing
     /// is an explicit new-atlas operation so existing retained runs cannot
-    /// silently sample unrelated texels.
+    /// silently sample unrelated texels. New entries reuse spare metadata
+    /// capacity or grow it geometrically up to the entry and byte limits.
+    /// Growth temporarily holds both allocations until the upload succeeds.
     pub fn upload_glyph(
         &self,
         atlas: &mut GlyphAtlas2d,
@@ -533,37 +535,18 @@ impl WgpuRenderer {
         }
         image::validate_image_region_upload(&atlas.image, entry.source, pixels.len())?;
         let insertion = validate_glyph_insertion(&atlas.entries, entry)?;
-        if insertion.is_some() {
-            validate_metadata_capacity(atlas.entries.len().saturating_add(1), atlas.budget)?;
-        }
-        let replacement_entries = if let Some(index) = insertion {
-            let new_len = atlas.entries.len() + 1;
-            let requested_bytes = new_len
-                .checked_mul(std::mem::size_of::<GlyphAtlasEntry>())
-                .ok_or(GlyphError::InvalidGlyph)?;
-            let mut replacement = Vec::new();
-            replacement
-                .try_reserve_exact(new_len)
-                .map_err(|_| GlyphError::AllocationFailed { requested_bytes })?;
-            replacement.extend_from_slice(&atlas.entries[..index]);
-            replacement.push(entry);
-            replacement.extend_from_slice(&atlas.entries[index..]);
-            let actual = replacement
-                .capacity()
-                .saturating_mul(std::mem::size_of::<GlyphAtlasEntry>());
-            if actual > atlas.budget.max_metadata_bytes {
-                return Err(GlyphError::MetadataBudgetExceeded {
-                    limit: atlas.budget.max_metadata_bytes,
-                    actual,
-                });
-            }
-            Some(replacement)
+        let replacement = if insertion.is_some() {
+            grow_atlas_entries(&atlas.entries, atlas.budget)?
         } else {
             None
         };
         let report = self.update_image_region(&mut atlas.image, entry.source, pixels)?;
-        if let Some(replacement) = replacement_entries {
-            atlas.entries = replacement;
+        if let Some(index) = insertion {
+            if let Some(entries) = replacement {
+                atlas.entries = entries;
+            }
+            // Capacity was reserved before the upload. Publication cannot allocate.
+            atlas.entries.insert(index, entry);
         }
         Ok(GlyphUploadReport {
             uploaded_bytes: report.uploaded_bytes(),
@@ -659,7 +642,11 @@ impl WgpuRenderer {
         ) {
             return Err(ImageError::RecoverySourceMismatch.into());
         }
-        validate_glyph_run_sources(&atlas.entries, &source.glyphs, source.batch.sprites())?;
+        validate_glyph_sources(
+            &atlas.entries,
+            source.glyphs.iter().map(|glyph| glyph.glyph),
+            source.batch.sprites(),
+        )?;
         validate_glyph_run_budget(source.glyphs.len(), source.budget)?;
         validate_glyph_membership(&atlas.entries, &source.glyphs)?;
         measure_glyphs(&source.glyphs)?;
@@ -1138,6 +1125,41 @@ fn glyph_coverage_max(
     lazy_coverage[node] + maximum
 }
 
+// Amortize cold atlas population without mutating even the retained capacity
+// until the upload succeeds. Keep sorted insertion and the overlap proof.
+fn grow_atlas_entries(
+    entries: &Vec<GlyphAtlasEntry>,
+    budget: GlyphAtlasBudget,
+) -> Result<Option<Vec<GlyphAtlasEntry>>, GlyphError> {
+    let count = entries.len().saturating_add(1);
+    validate_metadata_capacity(count, budget)?;
+    if count <= entries.capacity() {
+        return Ok(None);
+    }
+    let stride = std::mem::size_of::<GlyphAtlasEntry>();
+    let capacity = entries
+        .len()
+        .saturating_mul(2)
+        .max(count)
+        .min(budget.max_entries)
+        .min(budget.max_metadata_bytes / stride);
+    let mut replacement = Vec::new();
+    replacement
+        .try_reserve_exact(capacity)
+        .map_err(|_| GlyphError::AllocationFailed {
+            requested_bytes: capacity * stride,
+        })?;
+    let actual = replacement.capacity().saturating_mul(stride);
+    if actual > budget.max_metadata_bytes {
+        return Err(GlyphError::MetadataBudgetExceeded {
+            limit: budget.max_metadata_bytes,
+            actual,
+        });
+    }
+    replacement.extend_from_slice(entries);
+    Ok(Some(replacement))
+}
+
 fn validate_glyph_insertion(
     entries: &[GlyphAtlasEntry],
     entry: GlyphAtlasEntry,
@@ -1271,14 +1293,16 @@ fn validate_glyph_membership(
     Ok(())
 }
 
-fn validate_glyph_run_sources(
+// Recovery identity can be shared by independently populated atlas copies.
+// Check only the referenced glyphs so later insertions remain compatible.
+pub(super) fn validate_glyph_sources(
     entries: &[GlyphAtlasEntry],
-    glyphs: &[PositionedGlyph2d],
+    glyphs: impl ExactSizeIterator<Item = GlyphId>,
     sprites: &[ImageSprite2d],
 ) -> Result<(), GlyphError> {
     if glyphs.len() != sprites.len()
-        || glyphs.iter().zip(sprites).any(|(glyph, sprite)| {
-            find_entry(entries, glyph.glyph).map(GlyphAtlasEntry::source) != Some(sprite.source())
+        || glyphs.zip(sprites).any(|(glyph, sprite)| {
+            find_entry(entries, glyph).map(GlyphAtlasEntry::source) != Some(sprite.source())
         })
     {
         return Err(ImageError::RecoverySourceMismatch.into());
@@ -1391,6 +1415,30 @@ mod tests {
     }
 
     #[test]
+    fn cold_atlas_growth_reuses_capacity_within_entry_and_byte_limits() {
+        let stride = std::mem::size_of::<GlyphAtlasEntry>();
+        for (entry_limit, byte_limit) in [(1000, 1100 * stride), (1100, 1000 * stride)] {
+            let budget =
+                GlyphAtlasBudget::new(ImageBudget::default(), entry_limit, byte_limit).unwrap();
+            let mut entries = Vec::new();
+            let mut replacements = 0;
+            for id in 0..1000 {
+                if let Some(replacement) = grow_atlas_entries(&entries, budget).unwrap() {
+                    assert_eq!(entries, replacement);
+                    entries = replacement;
+                    replacements += 1;
+                }
+                assert!(entries.capacity() > entries.len());
+                assert!(entries.capacity() * stride <= byte_limit);
+                entries.push(GlyphAtlasEntry::new(GlyphId::new(id), rectangle(id)));
+            }
+            assert!(replacements <= 11);
+            assert!(grow_atlas_entries(&entries, budget).is_err());
+            assert_eq!(entries.len(), 1000);
+        }
+    }
+
+    #[test]
     fn incremental_glyph_overlap_is_rejected_before_metadata_or_pixel_update() {
         let entries = [GlyphAtlasEntry::new(
             GlyphId::new(1),
@@ -1474,11 +1522,19 @@ mod tests {
         let source_sprites = [ImageSprite2d::new(left, glyph.destination(), glyph.tint()).unwrap()];
 
         assert_eq!(
-            validate_glyph_run_sources(&source_entries, &[glyph], &source_sprites),
+            validate_glyph_sources(
+                &source_entries,
+                std::iter::once(glyph.glyph()),
+                &source_sprites
+            ),
             Ok(())
         );
         assert_eq!(
-            validate_glyph_run_sources(&forked_entries, &[glyph], &source_sprites),
+            validate_glyph_sources(
+                &forked_entries,
+                std::iter::once(glyph.glyph()),
+                &source_sprites
+            ),
             Err(GlyphError::Image(ImageError::RecoverySourceMismatch))
         );
     }
