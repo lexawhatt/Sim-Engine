@@ -38,7 +38,7 @@ text = ["wgpu", "fonts"]
 [dependencies]
 bytemuck = { version = "1.25.2", features = ["derive"], optional = true }
 wgpu = { version = "30.0.1", optional = true }
-ab_glyph = { version = "0.2.32", optional = true }
+ab_glyph = { version = "0.2.33", optional = true }
 rustybuzz = { version = "0.20.1", optional = true }
 
 [dev-dependencies]

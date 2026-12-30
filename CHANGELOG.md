@@ -32,6 +32,8 @@ changes.
 
 - Refresh the lockfile entries for `owned_ttf_parser`, `pin-project-lite`
   and the three `serde` packages to replace yanked patch releases.
+  The optional `fonts` feature requires `ab_glyph` 0.2.33 or newer for
+  compatibility with `owned_ttf_parser` 0.25.3.
 - Maximum-radius rounded fills share tangents without zero-area triangles.
   Repeated particle draws can reuse the instance buffer. Both phases of
   capped visibility selection apply the same boundary test.
