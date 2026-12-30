@@ -157,6 +157,7 @@ impl ImageBatchPlacement {
     /// Creates a portable logical translation and normalized multiplicative tint.
     /// Negative translation is supported. Target-dependent arithmetic is checked
     /// again before submission; leaving the target is ordinary clipping.
+    #[inline]
     pub fn new(translation: crate::LogicalScreenVector, tint: Color) -> Result<Self, ImageError> {
         let offset = translation.to_vec2();
         if ![offset.x, offset.y]
@@ -427,6 +428,7 @@ pub struct ImageSprite2d {
 
 impl ImageSprite2d {
     /// Creates a sprite. Atlas bounds are checked against an image at upload.
+    #[inline]
     pub fn new(
         source: ImageTexelRect,
         destination: LogicalViewportRegion,
@@ -595,7 +597,7 @@ impl ImageInstance {
         Self {
             destination: [origin.x, origin.y, viewport.width(), viewport.height()],
             uv_rect: mapped::region(sprite.source),
-            tint: sprite.tint.to_array(),
+            tint: sprite.tint.raw_channels(),
         }
     }
 

@@ -1,10 +1,9 @@
-use std::sync::Arc;
-
 use super::{
-    Image2d, ImageBatch2d, ImageBatchBudget, ImageBatchUploadReport, ImageError, ImageInstance,
-    ImageSprite2d, logical_image_region_is_portable, preflight_image_batch_capacity, proof,
+    Color, Image2d, ImageBatch2d, ImageBatchBudget, ImageBatchPlacement, ImageBatchUploadReport,
+    ImageError, ImageInstance, ImageSprite2d, LogicalViewportRegion,
+    logical_image_region_is_portable, preflight_image_batch_capacity, proof,
 };
-use crate::renderer::{WgpuRenderer, submit_pending_uploads};
+use crate::renderer::{LogicalScreenPosition, WgpuRenderer, submit_pending_uploads};
 
 pub(in crate::renderer) fn batch_retained_bytes(count: usize) -> usize {
     count.saturating_mul(ImageBatchBudget::RETAINED_BYTES_PER_SPRITE)
@@ -41,6 +40,33 @@ impl WgpuRenderer {
     }
 }
 
+impl ImageSprite2d {
+    // Both inputs already have normalized tints. Their product stays in [0, 1],
+    // so only the translated bounds need checking here. The batch updater still
+    // validates the final source, tint and portable destination before publication.
+    #[inline]
+    pub(in crate::renderer) fn placed(
+        self,
+        placement: ImageBatchPlacement,
+    ) -> Result<Self, ImageError> {
+        let origin = self.destination.origin().to_vec2() + placement.translation.to_vec2();
+        let viewport = self.destination.viewport();
+        let destination =
+            LogicalViewportRegion::new(LogicalScreenPosition::from_vec2(origin), viewport)
+                .map_err(|_| ImageError::InvalidPlacement)?;
+        if !(origin + viewport.size()).is_finite() {
+            return Err(ImageError::InvalidSprite);
+        }
+        let [r, g, b, a] = self.tint.raw_channels();
+        let [tr, tg, tb, ta] = placement.tint.raw_channels();
+        Ok(Self {
+            source: self.source,
+            destination,
+            tint: Color::rgba(r * tr, g * tg, b * tb, a * ta),
+        })
+    }
+}
+
 fn replacement_array<T: Copy>(
     current_capacity: usize,
     count: usize,
@@ -71,43 +97,81 @@ pub(in crate::renderer) fn update_image_batch_resources<I>(
 where
     I: Iterator<Item = ImageSprite2d> + Clone,
 {
-    if !Arc::ptr_eq(&image.renderer_identity, &batch.renderer_identity)
-        || !Arc::ptr_eq(&image.resource_identity, &batch.image_identity)
-    {
-        return Err(ImageError::RendererMismatch);
-    }
-    preflight_image_batch_capacity(device, count, budget)?;
-    let mut destinations_unchanged = count == batch.sprites.len();
-    let mut sprites_unchanged = destinations_unchanged;
-    let mut actual_count = 0;
-    for (index, sprite) in sprites.clone().enumerate() {
-        // Fuse count, source/tint, destination proof and equality checks. Glyph
-        // placements are a lazy transformed iterator; replaying it for each
-        // check would repeat the same construction and interval arithmetic.
-        if index >= count {
-            return Err(ImageError::InvalidSprite);
-        }
-        let previous = batch.sprites.get(index);
-        let same_destination = previous.is_some_and(|previous| {
-            proof::destination_bits(*previous) == proof::destination_bits(sprite)
-        });
-        if !sprite.source.fits(image.width, image.height)
-            || !sprite.tint.is_normalized()
-            || (!same_destination && !logical_image_region_is_portable(sprite.destination))
-        {
-            return Err(ImageError::InvalidSprite);
-        }
-        // Every stored sprite already passed this exact immutable destination
-        // proof. Reuse it only for all four bit-identical components, while
-        // validating source and tint even on geometry-preserving updates.
-        destinations_unchanged &= same_destination;
-        sprites_unchanged &= previous == Some(&sprite);
-        actual_count += 1;
-    }
-    if actual_count != count {
-        return Err(ImageError::InvalidSprite);
-    }
+    batch
+        .update_tracking_sources(device, queue, image, sprites, count, budget)
+        .map(|(report, _)| report)
+}
 
+impl ImageBatch2d {
+    // Glyph snapshots also need to know whether the ordered source rectangles
+    // changed. Gather this in the same pass that validates the lazy iterator.
+    pub(in crate::renderer) fn update_tracking_sources(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        image: &Image2d,
+        sprites: impl Iterator<Item = ImageSprite2d> + Clone,
+        count: usize,
+        budget: ImageBatchBudget,
+    ) -> Result<(ImageBatchUploadReport, bool), ImageError> {
+        super::validate_batch_image(image, self)?;
+        preflight_image_batch_capacity(device, count, budget)?;
+        let mut destinations_unchanged = count == self.sprites.len();
+        let mut sources_unchanged = destinations_unchanged;
+        let mut sprites_unchanged = destinations_unchanged;
+        let mut actual_count = 0;
+        for (index, sprite) in sprites.clone().enumerate() {
+            if index >= count {
+                return Err(ImageError::InvalidSprite);
+            }
+            let previous = self.sprites.get(index);
+            let same_destination = previous.is_some_and(|previous| {
+                proof::destination_bits(*previous) == proof::destination_bits(sprite)
+            });
+            // Each previous rectangle already fits this exact image identity.
+            // Replacing the image, even at the same size, changes its identity.
+            let same_source = previous.is_some_and(|old| old.source == sprite.source);
+            if (!same_source && !sprite.source.fits(image.width, image.height))
+                || !sprite.tint.is_normalized()
+                || (!same_destination && !logical_image_region_is_portable(sprite.destination))
+            {
+                return Err(ImageError::InvalidSprite);
+            }
+            sources_unchanged &= same_source;
+            destinations_unchanged &= same_destination;
+            // Once a write is needed, stop comparing full sprites. Keep checking
+            // every source and destination independently through the last glyph.
+            sprites_unchanged = sprites_unchanged && previous == Some(&sprite);
+            actual_count += 1;
+        }
+        if actual_count != count {
+            return Err(ImageError::InvalidSprite);
+        }
+        let report = publish(
+            device,
+            queue,
+            self,
+            sprites,
+            count,
+            budget,
+            destinations_unchanged,
+            sprites_unchanged,
+        )?;
+        Ok((report, sources_unchanged))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    batch: &mut ImageBatch2d,
+    sprites: impl Iterator<Item = ImageSprite2d>,
+    count: usize,
+    budget: ImageBatchBudget,
+    destinations_unchanged: bool,
+    sprites_unchanged: bool,
+) -> Result<ImageBatchUploadReport, ImageError> {
     let old_cpu = batch.recovery_memory_bytes();
     let old_gpu = batch.gpu_allocation_bytes();
     if sprites_unchanged && old_cpu <= budget.max_retained_bytes {

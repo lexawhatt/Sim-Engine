@@ -31,6 +31,7 @@ pub struct ScreenPrimitive2d {
 
 impl ScreenPrimitive2d {
     /// Creates a filled analytic circle. Colors must be finite normalized linear RGBA.
+    #[inline]
     pub fn circle(
         center: LogicalScreenPosition,
         radius: LogicalPixels,
@@ -49,6 +50,7 @@ impl ScreenPrimitive2d {
     /// Coincident endpoints are rejected; use a circle for a point. Extremely
     /// disproportionate length/width is rejected when cap coordinates lose
     /// portable f32 resolution, rather than silently rendering square ends.
+    #[inline]
     pub fn round_line(
         from: LogicalScreenPosition,
         to: LogicalScreenPosition,
@@ -91,6 +93,7 @@ impl ScreenPrimitive2d {
     }
 
     /// Creates a square-cornered filled rectangle with strictly positive logical size.
+    #[inline]
     pub fn rect(
         minimum: LogicalScreenPosition,
         size: LogicalScreenVector,
@@ -135,22 +138,30 @@ impl ScreenPrimitive2d {
         if !color.is_normalized() {
             return Err(ScreenPrimitiveError::InvalidColor);
         }
-        let signs = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
-        let precise_corners =
-            signs.map(|sign| [0, 1].map(|axis| along[axis] * sign[0] + across[axis] * sign[1]));
+        let [ax, ay] = along;
+        let [bx, by] = across;
+        // Opposite offsets have identical absolute values before and after
+        // rounding. Still form all four sums to preserve the sign of zero on
+        // exact cancellation, including in bytewise snapshot comparisons.
+        let precise_corners = [
+            [-ax - bx, -ay - by],
+            [ax - bx, ay - by],
+            [ax + bx, ay + by],
+            [-ax + bx, -ay + by],
+        ];
         let corners = precise_corners.map(|corner| corner.map(|value| value as f32));
+        let anchor = center.map(|value| value as f32);
         let gpu = ScreenPrimitiveGpu {
-            anchor: [center[0] as f32, -center[1] as f32],
+            anchor: [anchor[0], -anchor[1]],
             corners: corners.map(|corner| [corner[0], -corner[1]]),
             shape: [KIND as f32, ratio as f32],
-            color: color.to_array(),
+            color: color.raw_channels(),
         };
-        if !gpu
-            .anchor
-            .into_iter()
-            .chain(gpu.corners.into_iter().flatten())
-            .chain(gpu.shape)
-            .all(is_portable_shader_source)
+        // The portable envelope is sign invariant. The kind is a small
+        // integer and round_line already checked the only nonzero ratio.
+        if !anchor.into_iter().all(is_portable_shader_source)
+            || !corners[0].into_iter().all(is_portable_shader_source)
+            || !corners[1].into_iter().all(is_portable_shader_source)
             || corners[0] == corners[1]
             || corners[1] == corners[2]
         {
@@ -159,17 +170,25 @@ impl ScreenPrimitive2d {
         // Bound conversion and fragment classification separately from topology.
         // A finite, nondegenerate quad can still move a visible edge by hundreds
         // of pixels when a huge midpoint/extent cancels near the viewport.
-        let mut conversion_error = 0.0_f64;
-        for (precise, stored) in precise_corners.into_iter().zip(corners) {
-            for axis in 0..2 {
-                conversion_error = conversion_error.max(
-                    (f64::from(center[axis] as f32) - center[axis]).abs()
-                        + (f64::from(stored[axis]) - precise[axis]).abs(),
-                );
-            }
-        }
-        let extent = (along[0] * along[0] + along[1] * along[1]).sqrt()
-            + (across[0] * across[0] + across[1] * across[1]).sqrt();
+        // Opposite corners have the same absolute conversion error. Circles
+        // use the original f32 center and radius directly.
+        let conversion_error = if KIND == 0 {
+            0.0
+        } else {
+            let error = [0, 1].map(|axis| {
+                let center_error = (f64::from(anchor[axis]) - center[axis]).abs();
+                let first = (f64::from(corners[0][axis]) - precise_corners[0][axis]).abs();
+                let second = (f64::from(corners[1][axis]) - precise_corners[1][axis]).abs();
+                center_error + first.max(second)
+            });
+            error[0].max(error[1])
+        };
+        let extent = if KIND == 1 {
+            (ax * ax + ay * ay).sqrt() + (bx * bx + by * by).sqrt()
+        } else {
+            // Axis-aligned half sizes are positive f32 values or exact halves.
+            ax + by
+        };
         // The local circle/capsule calculation contains bounded products and
         // subtraction after interpolation. In logical units its absolute error
         // scales with extent, including ratio rounding at long capsule ends.

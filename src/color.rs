@@ -87,11 +87,18 @@ impl Color {
     }
 
     /// Returns true when every channel is finite and lies in `0.0..=1.0`.
+    #[inline]
     pub fn is_normalized(self) -> bool {
-        self.is_finite()
-            && [self.r, self.g, self.b, self.a]
-                .into_iter()
-                .all(|channel| (0.0..=1.0).contains(&channel))
+        // The ordered bounds reject NaNs and infinities in the same pass.
+        self.raw_channels()
+            .into_iter()
+            .all(|channel| (0.0..=1.0).contains(&channel))
+    }
+
+    // Use for validation or for colors whose normalized range was already
+    // established by their enclosing type. Public to_array sanitizes inputs.
+    pub(crate) const fn raw_channels(self) -> [f32; 4] {
+        [self.r, self.g, self.b, self.a]
     }
 
     /// Sanitizes every channel to `0.0..=1.0`.
@@ -108,8 +115,7 @@ impl Color {
 
     /// Returns clamped channels in RGBA order for GPU vertex data.
     pub fn to_array(self) -> [f32; 4] {
-        let color = self.clamp();
-        [color.r, color.g, color.b, color.a]
+        self.clamp().raw_channels()
     }
 
     /// Converts to the `wgpu` clear color type.
@@ -238,6 +244,30 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::Color;
+
+    #[test]
+    fn normalized_channels_must_each_be_in_the_closed_unit_interval() {
+        let valid = Color::rgba(-0.0, 0.0, f32::from_bits(1), 1.0);
+        assert!(valid.is_normalized());
+        assert_eq!(
+            valid.raw_channels().map(f32::to_bits),
+            valid.to_array().map(f32::to_bits)
+        );
+        for channel in 0..4 {
+            for value in [
+                f32::NAN,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+                -f32::MIN_POSITIVE,
+                1.0 + f32::EPSILON,
+            ] {
+                let mut channels = [0.5; 4];
+                channels[channel] = value;
+                let [r, g, b, a] = channels;
+                assert!(!Color::rgba(r, g, b, a).is_normalized());
+            }
+        }
+    }
 
     #[test]
     fn clamp_sanitizes_non_finite_channels() {

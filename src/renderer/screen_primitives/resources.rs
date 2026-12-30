@@ -33,11 +33,11 @@ fn reserve<T>(count: usize) -> Result<Vec<T>, ScreenPrimitiveError> {
 }
 
 fn span_count(primitives: &[ScreenPrimitive2d]) -> usize {
-    primitives
-        .iter()
-        .enumerate()
-        .filter(|(index, primitive)| *index == 0 || primitives[*index - 1].clip != primitive.clip)
-        .count()
+    usize::from(!primitives.is_empty())
+        + primitives
+            .windows(2)
+            .filter(|pair| pair[0].clip != pair[1].clip)
+            .count()
 }
 
 pub(super) struct SnapshotMetadata {
@@ -74,8 +74,21 @@ pub(super) fn fill_instances(
     }
 }
 
-fn fill_spans(batches: &mut Vec<PreparedDrawBatch>, primitives: &[ScreenPrimitive2d]) {
+fn fill_spans(
+    batches: &mut Vec<PreparedDrawBatch>,
+    primitives: &[ScreenPrimitive2d],
+    spans: usize,
+) {
     batches.clear();
+    // The budget preflight already compared every adjacent clip. A single
+    // contiguous run needs no second traversal or per-instance end writes.
+    if spans == 1 {
+        batches.push(PreparedDrawBatch {
+            vertex_range: 0..primitives.len() as u32,
+            screen_clip: primitives[0].clip,
+        });
+        return;
+    }
     for (index, primitive) in primitives.iter().enumerate() {
         if let Some(last) = batches.last_mut()
             && last.screen_clip == primitive.clip
@@ -163,7 +176,7 @@ pub(in crate::renderer) fn create(
         budget.max_retained_bytes,
     )?;
     let metadata = fill_instances(&mut instances, primitives);
-    fill_spans(&mut draw_batches, primitives);
+    fill_spans(&mut draw_batches, primitives, spans);
     let instance_buffer = buffer(device, count);
     if !instances.is_empty() {
         queue.write_buffer(&instance_buffer, 0, bytemuck::cast_slice(&instances));
@@ -234,7 +247,7 @@ pub(in crate::renderer) fn update(
         batch.instance_buffer = instance_buffer;
         batch.capacity = count;
     }
-    fill_spans(&mut batch.draw_batches, primitives);
+    fill_spans(&mut batch.draw_batches, primitives, spans);
     let quality = if changed {
         let metadata = fill_instances(&mut batch.instances, primitives);
         batch.primitive_counts = metadata.counts;
@@ -316,4 +329,44 @@ pub(in crate::renderer) fn restore(
         quality: source.quality,
         proof_cache: Mutex::new([(None, false); 8]),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Color, LogicalPixels, LogicalScreenPosition, LogicalScreenVector, ScreenClipRect};
+
+    #[test]
+    fn preflight_spans_cover_empty_uniform_and_disjoint_runs_in_order() {
+        let position = LogicalScreenPosition::new(4.0, 5.0);
+        let radius = LogicalPixels::new(1.0).unwrap();
+        let plain = ScreenPrimitive2d::circle(position, radius, Color::WHITE).unwrap();
+        let size = LogicalScreenVector::new(12.5, 12.5);
+        let clip = ScreenClipRect::from_min_size(position, size).unwrap();
+        let clipped = plain.with_clip(clip);
+        let mut batches = Vec::with_capacity(3);
+        let mut check = |items: &[ScreenPrimitive2d], expected: &[PreparedDrawBatch]| {
+            let spans = span_count(items);
+            assert_eq!(spans, expected.len());
+            let (_, allocations) =
+                crate::test_allocations::count(|| fill_spans(&mut batches, items, spans));
+            assert_eq!(allocations, 0);
+            assert_eq!(batches.as_slice(), expected);
+        };
+        let span = |vertex_range, screen_clip| PreparedDrawBatch {
+            vertex_range,
+            screen_clip,
+        };
+        check(
+            &[clipped, plain, plain, clipped],
+            &[
+                span(0..1, Some(clip)),
+                span(1..3, None),
+                span(3..4, Some(clip)),
+            ],
+        );
+        check(&[clipped; 64], &[span(0..64, Some(clip))]);
+        check(&[plain], &[span(0..1, None)]);
+        check(&[], &[]);
+    }
 }

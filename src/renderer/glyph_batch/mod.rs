@@ -1,9 +1,9 @@
 //! Ordered snapshots of already prepared glyph runs sharing one atlas.
 
 use super::{
-    Color, GlyphAtlas2d, GlyphError, GlyphId, GlyphRun2d, ImageBatch2d, ImageBatchBudget,
-    ImageBatchPlacement, ImageBatchUploadReport, ImageSprite2d, LogicalScreenPosition,
-    LogicalViewportRegion, ScreenClipRect, WgpuRenderer, glyph, image,
+    GlyphAtlas2d, GlyphError, GlyphId, GlyphRun2d, ImageBatch2d, ImageBatchBudget,
+    ImageBatchPlacement, ImageBatchUploadReport, ImageSprite2d, ScreenClipRect, WgpuRenderer,
+    glyph, image,
 };
 
 #[cfg(test)]
@@ -354,24 +354,10 @@ fn translated_sprite(
     sprite: ImageSprite2d,
     placement: ImageBatchPlacement,
 ) -> Result<ImageSprite2d, GlyphError> {
-    let origin = sprite.destination().origin().to_vec2() + placement.translation().to_vec2();
-    let destination = LogicalViewportRegion::new(
-        LogicalScreenPosition::from_vec2(origin),
-        sprite.destination().viewport(),
-    )
-    .map_err(|_| GlyphError::InvalidGlyph)?;
-    let first = sprite.tint().to_array();
-    let second = placement.tint().to_array();
-    Ok(ImageSprite2d::new(
-        sprite.source(),
-        destination,
-        Color::rgba(
-            first[0] * second[0],
-            first[1] * second[1],
-            first[2] * second[2],
-            first[3] * second[3],
-        ),
-    )?)
+    sprite.placed(placement).map_err(|error| match error {
+        super::ImageError::InvalidPlacement => GlyphError::InvalidGlyph,
+        error => GlyphError::Image(error),
+    })
 }
 
 fn validate_placements(
@@ -430,11 +416,13 @@ fn image_budget(
 }
 
 fn fill_metadata(
-    glyph_ids: &mut Vec<GlyphId>,
+    mut glyph_ids: Option<&mut Vec<GlyphId>>,
     spans: &mut Vec<GlyphBatchSpan>,
     placements: &[GlyphRunPlacement2d<'_>],
 ) {
-    glyph_ids.clear();
+    if let Some(ids) = &mut glyph_ids {
+        ids.clear();
+    }
     spans.clear();
     let mut first = 0_u32;
     for entry in placements {
@@ -442,7 +430,9 @@ fn fill_metadata(
         if count == 0 {
             continue;
         }
-        glyph_ids.extend(entry.run.glyphs().iter().map(|glyph| glyph.glyph()));
+        if let Some(ids) = &mut glyph_ids {
+            ids.extend(entry.run.glyphs().iter().map(|glyph| glyph.glyph()));
+        }
         let end = first + count;
         if let Some(last) = spans.last_mut()
             && last.clip == entry.clip
@@ -492,7 +482,7 @@ fn create_resources(
         sprites,
         image_budget,
     )?;
-    fill_metadata(&mut glyph_ids, &mut spans, placements);
+    fill_metadata(Some(&mut glyph_ids), &mut spans, placements);
     Ok(GlyphBatch2d {
         batch,
         spans,
@@ -543,21 +533,15 @@ fn update_resources(
             .batch
             .sprites()
             .iter()
-            .filter_map(move |sprite| translated_sprite(*sprite, entry.placement).ok())
+            .filter_map(move |sprite| sprite.placed(entry.placement).ok())
     });
-    let instances = image::update_image_batch_resources(
-        device,
-        queue,
-        image,
-        &mut batch.batch,
-        sprites,
-        count,
-        budget,
-    )
-    .map_err(|error| match error {
-        super::ImageError::InvalidSprite => GlyphError::InvalidGlyph,
-        error => GlyphError::Image(error),
-    })?;
+    let (instances, sources_unchanged) = batch
+        .batch
+        .update_tracking_sources(device, queue, image, sprites, count, budget)
+        .map_err(|error| match error {
+            super::ImageError::InvalidSprite => GlyphError::InvalidGlyph,
+            error => GlyphError::Image(error),
+        })?;
     let peak_retained_bytes = instances
         .peak_retained_bytes()
         .saturating_add(metadata_bytes(old_glyphs, old_spans))
@@ -568,10 +552,18 @@ fn update_resources(
     if let Some(spans) = new_spans {
         batch.spans = spans;
     }
+    // This live atlas has disjoint, immutable glyph rectangles. Matching all
+    // sources in order proves matching IDs even if placements were regrouped.
+    // A compacted ID array still needs populating. Always refresh clip spans.
+    let refresh_ids = new_ids.is_some() || !sources_unchanged;
     if let Some(ids) = new_ids {
         batch.glyph_ids = ids;
     }
-    fill_metadata(&mut batch.glyph_ids, &mut batch.spans, placements);
+    fill_metadata(
+        refresh_ids.then_some(&mut batch.glyph_ids),
+        &mut batch.spans,
+        placements,
+    );
     batch.placement_count = placements.len();
     Ok(GlyphBatchUploadReport {
         instances,

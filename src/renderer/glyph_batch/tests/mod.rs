@@ -1,5 +1,7 @@
 use super::*;
-use crate::{LogicalScreenVector, LogicalViewport};
+use crate::{
+    Color, LogicalScreenPosition, LogicalScreenVector, LogicalViewport, LogicalViewportRegion,
+};
 
 mod gpu;
 mod update_diagnostic;
@@ -67,5 +69,29 @@ fn translated_overflow_is_rejected_before_publication() {
     assert_eq!(
         placed_sprite(sprite, placement),
         Err(GlyphError::InvalidGlyph)
+    );
+}
+
+#[test]
+fn placement_distinguishes_origin_and_endpoint_overflow() {
+    let source = crate::ImageTexelRect::new(0, 0, 1, 1).unwrap();
+    let placement = ImageBatchPlacement::new(
+        LogicalScreenVector::new(crate::renderer::MAX_PORTABLE_SHADER_VALUE, 0.0),
+        Color::WHITE,
+    )
+    .unwrap();
+    let place = |x, width| {
+        let region = LogicalViewportRegion::new(
+            LogicalScreenPosition::new(x, 0.0),
+            LogicalViewport::new(width, 1.0).unwrap(),
+        )
+        .unwrap();
+        let sprite = ImageSprite2d::new(source, region, Color::WHITE).unwrap();
+        placed_sprite(sprite, placement)
+    };
+    assert_eq!(place(f32::MAX, 1.0), Err(GlyphError::InvalidGlyph));
+    assert_eq!(
+        place(0.0, f32::MAX),
+        Err(GlyphError::Image(crate::ImageError::InvalidSprite))
     );
 }

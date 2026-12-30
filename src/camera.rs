@@ -612,11 +612,26 @@ impl Camera2d {
     /// Converts a world-space point into logical screen pixel coordinates.
     ///
     /// Returns an error if finite values overflow during the transform.
+    #[inline]
     pub fn world_to_screen(
         self,
         world: Vec2,
         viewport: LogicalViewport,
     ) -> Result<LogicalScreenPosition, Camera2dError> {
+        // At zero depth, tilt and rotation the camera only pans and zooms.
+        // Keep the original f32 operation order. Either sign of a zero offset
+        // gives the same sum with a positive viewport half-size (or +0).
+        if self.rotation == 0.0 && self.projection.tilt == 0.0 && world.is_finite() {
+            let relative = world - self.center;
+            let screen = LogicalScreenPosition::new(
+                viewport.width() * 0.5 + relative.x * self.zoom,
+                viewport.height() * 0.5 - relative.y * self.zoom,
+            );
+            if screen.is_finite() {
+                return Ok(screen);
+            }
+        }
+        // Keep all error classification in the general transform.
         self.projected_world_to_screen(world, 0.0, viewport)
     }
 
@@ -851,6 +866,63 @@ mod tests {
 
         assert!((roundtrip.x - world.x).abs() < 0.001);
         assert!((roundtrip.y - world.y).abs() < 0.001);
+    }
+
+    #[test]
+    fn flat_projection_matches_general_transform_bit_for_bit() {
+        let tiny = f32::from_bits(1);
+        let bits = |screen: LogicalScreenPosition| {
+            let point = screen.to_vec2();
+            [point.x.to_bits(), point.y.to_bits()]
+        };
+        for (center, zoom) in [
+            (Vec2::new(-0.0, 0.0), 1.0),
+            (Vec2::new(12.375, -9.625), 1.08),
+            (Vec2::splat(f32::MAX), Camera2d::MIN_ZOOM),
+            (Vec2::ZERO, f32::MAX),
+        ] {
+            let mut camera = Camera2d::new(center, zoom).unwrap();
+            for (rotation, tilt, scale) in [
+                (0.0, 0.0, 1.0),
+                (-0.0, 0.0, -f32::MAX),
+                (0.0, -0.0, f32::MAX),
+                (-0.0, -0.0, -0.0),
+                (0.25, 0.0, 1.0),
+                (0.0, 0.25, 1.0),
+            ] {
+                camera.set_rotation(rotation).unwrap();
+                camera.set_projection(test_projection(tilt, scale));
+                for viewport in [
+                    test_viewport(),
+                    LogicalViewport::new(tiny, tiny).unwrap(),
+                    LogicalViewport::new(f32::MAX, f32::MAX).unwrap(),
+                ] {
+                    for world in [
+                        center,
+                        Vec2::new(0.0, -0.0),
+                        Vec2::new(-0.0, 0.0),
+                        Vec2::new(-tiny, tiny),
+                        Vec2::new(-640.0, 360.0),
+                        Vec2::new(17.25, 8.875),
+                        Vec2::new(-f32::MAX, f32::MAX),
+                        Vec2::new(f32::INFINITY, 0.0),
+                    ] {
+                        let expected = camera.projected_world_to_screen(world, 0.0, viewport);
+                        assert_eq!(
+                            camera.world_to_screen(world, viewport).map(bits),
+                            expected.map(bits),
+                            "{camera:?} {world:?} {viewport:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let invalid = Vec2::new(f32::NAN, 0.0);
+        assert!(matches!(
+            Camera2d::default().world_to_screen(invalid, test_viewport()),
+            Err(Camera2dError::InvalidProjectionInput { world, depth })
+                if world.x.is_nan() && depth.to_bits() == 0
+        ));
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub struct LogicalPixels(f32);
 
 impl LogicalPixels {
     /// Labels a positive finite scalar as logical screen pixels.
+    #[inline]
     pub fn new(value: f32) -> Result<Self, UnitError> {
         positive_finite(value)
             .then_some(Self(value))

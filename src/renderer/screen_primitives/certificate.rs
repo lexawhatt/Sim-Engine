@@ -63,44 +63,68 @@ impl Certificate {
     #[inline]
     pub(super) fn include(&mut self, instance: &ScreenPrimitiveGpu) {
         self.empty = false;
-        // This is a proof domain, not an input limit: anything outside it goes
-        // through the original interval proof and keeps the same error result.
-        let in_domain = |value: f32| {
-            value == 0.0
-                || (value.is_finite()
-                    && (2.0_f32.powi(-16)..=2.0_f32.powi(20)).contains(&value.abs()))
-        };
-        self.eligible &= instance
-            .anchor
-            .into_iter()
-            .chain(instance.corners.into_iter().flatten())
-            .all(in_domain);
+        // ScreenPrimitive2d::build is the sole producer of these offsets.
+        // Opposite pairs have identical magnitudes, including signed zeros.
+        let [a, b, c, d] = instance.corners;
+        debug_assert_eq!(a, c.map(|v| -v));
+        debug_assert_eq!(b, d.map(|v| -v));
         for axis in 0..2 {
             self.anchor_maximum[axis] =
                 self.anchor_maximum[axis].max(f64::from(instance.anchor[axis]).abs());
-            for corner in instance.corners {
-                self.corner_maximum[axis] =
-                    self.corner_maximum[axis].max(f64::from(corner[axis]).abs());
-            }
+            self.corner_maximum[axis] =
+                self.corner_maximum[axis].max(f64::from(a[axis].abs().max(b[axis].abs())));
         }
-        for indices in [[0, 1, 2], [0, 2, 3]] {
-            let points = indices.map(|index| instance.corners[index].map(f64::from));
-            let first = [points[1][0] - points[0][0], points[1][1] - points[0][1]];
-            let second = [points[2][0] - points[0][0], points[2][1] - points[0][1]];
+        // Quality still needs every coordinate maximum even after a single
+        // outlier has made this batch ineligible for the aggregate proof.
+        if !self.eligible {
+            return;
+        }
+        // Magnitude bits order nonnegative floats. Both infinities and NaNs
+        // are above the upper bound, and both zero signs map to zero.
+        let in_domain = |value: f32| {
+            const MIN: u32 = (1.0_f32 / 65_536.0).to_bits();
+            const MAX: u32 = 1_048_576.0_f32.to_bits();
+            let bits = value.abs().to_bits();
+            bits == 0 || (MIN..=MAX).contains(&bits)
+        };
+        if !instance.anchor.into_iter().all(in_domain)
+            || !a.into_iter().all(in_domain)
+            || !b.into_iter().all(in_domain)
+        {
+            self.eligible = false;
+            return;
+        }
+        let origin = a.map(f64::from);
+        let edge = |point: [f32; 2]| {
+            [
+                f64::from(point[0]) - origin[0],
+                f64::from(point[1]) - origin[1],
+            ]
+        };
+        let side = edge(b);
+        let diagonal = edge(c);
+        let other_side = edge(d);
+        // Both triangles use the same directed diagonal. The determinant
+        // error terms and ordered L1 sums differ, so retain both bounds.
+        for (first, second) in [(side, diagonal), (diagonal, other_side)] {
             let positive = first[0] * second[1];
             let negative = first[1] * second[0];
             // Account for f64 preprocessing instead of treating this host
             // determinant as exact real arithmetic.
             let lower_area = (positive - negative).abs()
                 - 64.0 * f64::EPSILON * (positive.abs() + negative.abs());
-            let perimeter = first.into_iter().chain(second).map(f64::abs).sum::<f64>();
+            let perimeter = first[0].abs() + first[1].abs() + second[0].abs() + second[1].abs();
             self.minimum_area_ratio = self.minimum_area_ratio.min(lower_area / (perimeter + 1.0));
             self.eligible &= lower_area > 0.0 && lower_area.is_finite();
-            for edge in first.into_iter().chain(second).map(f64::abs) {
-                self.maximum_edge = self.maximum_edge.max(edge);
-                if edge > 0.0 {
-                    self.minimum_nonzero_edge = self.minimum_nonzero_edge.min(edge);
-                }
+        }
+        for edge in [side, diagonal, other_side]
+            .into_iter()
+            .flatten()
+            .map(f64::abs)
+        {
+            self.maximum_edge = self.maximum_edge.max(edge);
+            if edge > 0.0 {
+                self.minimum_nonzero_edge = self.minimum_nonzero_edge.min(edge);
             }
         }
     }

@@ -521,3 +521,25 @@ fn verify_geometry_only_preservation(device: &wgpu::Device, queue: &wgpu::Queue)
         "presentation-only update discarded exact rejection"
     );
 }
+
+#[test]
+fn positive_certificate_rejects_subnormal_and_nonfinite_dimensions() {
+    let origin = Vec2::new(12.5, 19.0);
+    assert!(super::positive_sprite_certificate(
+        origin,
+        Vec2::splat(f32::MIN_POSITIVE)
+    ));
+    for value in [
+        f32::from_bits(1),
+        f32::MIN_POSITIVE.next_down(),
+        f32::NAN,
+        f32::INFINITY,
+        -1.0,
+        0.0,
+    ] {
+        for size in [Vec2::new(1.0, value), Vec2::new(value, 1.0)] {
+            assert!(!super::positive_sprite_certificate(origin, size));
+            assert!(!super::positive_sprite_certificate(size, origin));
+        }
+    }
+}

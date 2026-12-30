@@ -245,6 +245,73 @@ fn verify_forked_atlas(
         let restored = restore(&batch, entries).unwrap();
         assert_eq!(restored.batch.sprites(), batch.batch.sprites());
     }
+    // Moving/tinting the first glyph requires an upload. A different last
+    // source must still invalidate the recovery IDs without any count change.
+    {
+        let first = make_run(device, queue, Arc::clone(&identity), &atlas);
+        let first_entry = GlyphRunPlacement2d::new(&first, ImageBatchPlacement::default());
+        let moved = GlyphRunPlacement2d::new(
+            &first,
+            ImageBatchPlacement::new(
+                LogicalScreenVector::new(4.0, -2.0),
+                Color::rgba(1.0, 0.5, 0.25, 0.5),
+            )
+            .unwrap(),
+        );
+        let mut last = make_run(device, queue, Arc::clone(&identity), &atlas);
+        let second = GlyphRunPlacement2d::new(&last, ImageBatchPlacement::default());
+        update_resources(
+            device,
+            queue,
+            &atlas.image,
+            &mut batch,
+            &[first_entry, second],
+        )
+        .unwrap();
+        let before = crate::renderer::standalone_upload_submissions();
+        let report =
+            update_resources(device, queue, &atlas.image, &mut batch, &[moved, second]).unwrap();
+        assert_eq!(crate::renderer::standalone_upload_submissions(), before + 1);
+        assert_eq!(
+            report.instances().uploaded_instance_bytes(),
+            2 * ImageBatchBudget::GPU_BYTES_PER_SPRITE
+        );
+        assert_eq!(batch.glyph_ids, [original.glyph(), original.glyph()]);
+        assert_eq!(
+            batch.batch.sprites()[0],
+            placed_sprite(first.batch.sprites()[0], moved.placement()).unwrap()
+        );
+        assert!(restore(&batch, vec![original]).is_ok());
+
+        let changed =
+            PositionedGlyph2d::new(extra.glyph(), last.glyphs()[0].destination(), Color::WHITE)
+                .unwrap();
+        glyph::update_glyph_run_resources(device, queue, &atlas, &mut last, &[changed]).unwrap();
+        let second = GlyphRunPlacement2d::new(&last, ImageBatchPlacement::default());
+        update_resources(
+            device,
+            queue,
+            &atlas.image,
+            &mut batch,
+            &[first_entry, second],
+        )
+        .unwrap();
+        assert_eq!(batch.glyph_ids, [original.glyph(), extra.glyph()]);
+        assert!(matches!(
+            restore(&batch, vec![original]),
+            Err(GlyphError::Image(ImageError::RecoverySourceMismatch))
+        ));
+        update_resources(
+            device,
+            queue,
+            &atlas.image,
+            &mut batch,
+            &[second, first_entry],
+        )
+        .unwrap();
+        assert_eq!(batch.glyph_ids, [extra.glyph(), original.glyph()]);
+        assert!(restore(&batch, vec![original, extra]).is_ok());
+    }
     // A subsequent update replaces per-sprite recovery requirements, including
     // when all temporary source runs have been dropped by the time we restore.
     {
@@ -294,8 +361,15 @@ fn verify_clip_compaction(
             + GlyphBatchBudget::RETAINED_BYTES_PER_PLACEMENT,
     )
     .unwrap();
-    let mut batch =
-        create_resources(device, queue, identity, &atlas.image, &[entry; 3], budget).unwrap();
+    let mut batch = create_resources(
+        device,
+        queue,
+        Arc::clone(&identity),
+        &atlas.image,
+        &[entry; 3],
+        budget,
+    )
+    .unwrap();
     assert_eq!(batch.recovery_memory_bytes(), budget.max_retained_bytes());
     let buffer = batch.batch.instance_buffer.clone();
     update_resources(device, queue, &atlas.image, &mut batch, &[entry; 2]).unwrap();
@@ -308,6 +382,7 @@ fn verify_clip_compaction(
         submissions
     );
     assert_eq!(result.draw_count(), 2);
+    assert_eq!(batch.glyph_ids, [GlyphId::new(7); 2]);
     assert_eq!(result.instances().uploaded_instance_bytes(), 0);
     assert!(!result.instances().replaced_instance_buffer());
     assert_eq!(buffer, batch.batch.instance_buffer);
@@ -333,6 +408,26 @@ fn verify_clip_compaction(
     assert_eq!(batch.draw_count(), 1);
     assert_eq!(batch.recovery_memory_bytes(), budget.max_retained_bytes());
     assert_eq!(buffer, batch.batch.instance_buffer);
+
+    // Force clip growth to displace the spare ID slot as well as image storage.
+    // Source order is unchanged, but the newly allocated ID array starts empty.
+    let glyph = GlyphBatchBudget::RETAINED_BYTES_PER_GLYPH;
+    let span = GlyphBatchBudget::RETAINED_BYTES_PER_PLACEMENT;
+    let active = 1 + glyph.div_ceil(span);
+    let limit = active * (glyph + span);
+    let tight = GlyphBatchBudget::new(active + 1, active + 1, limit).unwrap();
+    let mut inputs = vec![entry; active + 1];
+    let mut batch =
+        create_resources(device, queue, identity, &atlas.image, &inputs, tight).unwrap();
+    inputs.pop();
+    update_resources(device, queue, &atlas.image, &mut batch, &inputs).unwrap();
+    for item in inputs.iter_mut().step_by(2) {
+        *item = clipped;
+    }
+    let report = update_resources(device, queue, &atlas.image, &mut batch, &inputs).unwrap();
+    assert_eq!(report.instances().uploaded_instance_bytes(), 0);
+    assert_eq!(report.retained_bytes(), limit);
+    assert_eq!(batch.glyph_ids, vec![GlyphId::new(7); active]);
 }
 
 fn verify_update_scan_rejections(
@@ -496,6 +591,7 @@ fn verify_budgets(
     assert_eq!(batch.batch.instance_buffer, buffer);
     update_resources(device, queue, &atlas.image, &mut batch, &[]).unwrap();
     assert_eq!(batch.glyph_count(), 0);
+    assert!(batch.glyph_ids.is_empty());
     assert_eq!(batch.draw_count(), 0);
     assert_eq!(batch.batch.instance_buffer, buffer);
     update_resources(device, queue, &atlas.image, &mut batch, &[entry; 3]).unwrap();

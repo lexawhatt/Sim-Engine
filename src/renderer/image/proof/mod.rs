@@ -104,14 +104,16 @@ pub(in crate::renderer) fn sprites_are_safe_for_target(
         let destination = sprite.destination();
         let origin = destination.origin().to_vec2();
         let size = destination.viewport().size();
+        // For ordinary positive destinations the certificate proves source
+        // portability as well as the target transform in one set of bounds.
+        if positive_target && positive_sprite_certificate(origin, size) {
+            return true;
+        }
         if ![origin.x, origin.y, size.x, size.y]
             .into_iter()
             .all(is_portable_shader_source)
         {
             return false;
-        }
-        if positive_target && positive_sprite_certificate(origin, size) {
-            return true;
         }
         let horizontal = shader_interval_sum_range([
             (f64::from(viewport_origin.x), f64::from(viewport_origin.x)),
@@ -152,7 +154,7 @@ fn positive_target_certificate(viewport_origin: Vec2, clip: [f32; 4]) -> bool {
 }
 
 fn positive_sprite_certificate(origin: Vec2, size: Vec2) -> bool {
-    // Sources passed their original finite/normal checks above. In each axis
+    // These bounds imply finite normal sources on both axes. In each axis
     // let s=viewport_origin+origin>=1 and 0<size<=2^20. The three-term interval
     // uses at most gamma(3): lower >= s*(1-gamma3)-gamma3*2^20-3*MIN > 0.624,
     // while upper < 2^22. At scales [2^-20,1], both clip products stay normal
@@ -161,6 +163,6 @@ fn positive_sprite_certificate(origin: Vec2, size: Vec2) -> bool {
     [origin.x, origin.y]
         .into_iter()
         .all(|value| (1.0..=CERTIFICATE_MAXIMUM).contains(&value))
-        && size.x <= CERTIFICATE_MAXIMUM
-        && size.y <= CERTIFICATE_MAXIMUM
+        && (f32::MIN_POSITIVE..=CERTIFICATE_MAXIMUM).contains(&size.x)
+        && (f32::MIN_POSITIVE..=CERTIFICATE_MAXIMUM).contains(&size.y)
 }

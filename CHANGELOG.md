@@ -34,6 +34,9 @@ changes.
   and the three `serde` packages to replace yanked patch releases.
   The optional `fonts` feature requires `ab_glyph` 0.2.33 or newer for
   compatibility with `owned_ttf_parser` 0.25.3.
+- Panning and zooming a flat camera skip the general rotation and tilt
+  transform. Analytic primitives reuse symmetric corner bounds. Glyph batch
+  updates keep the ID array when the same atlas rectangles stay in order.
 - Maximum-radius rounded fills share tangents without zero-area triangles.
   Repeated particle draws can reuse the instance buffer. Both phases of
   capped visibility selection apply the same boundary test.
